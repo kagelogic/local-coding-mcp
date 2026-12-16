@@ -996,14 +996,12 @@ test("Skills: compact tools/list description & action=list for large catalogs", 
         headers: hdr,
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
       });
-      const listText = await listRes.text();
+      const listBody = await parseSseOrJson(listRes);
+      const listText = JSON.stringify(listBody);
       assert.ok(
         listText.length < 20_000,
         `tools/list response still too large: ${listText.length}`,
       );
-      const dataLine = listText.split("\n").find((l) => l.startsWith("data: "));
-      assert.ok(dataLine);
-      const listBody = JSON.parse(dataLine.slice(6));
       const skillTool = listBody.result.tools.find((t: { name: string }) => t.name === "skill");
       assert.ok(skillTool);
       assert.ok(skillTool.description.length < 500);
@@ -1219,7 +1217,7 @@ test("Search: missing rg returns clear grep error and glob uses native fallback"
   }
 });
 
-test("Streamable HTTP: explicit SSE keep-alive heartbeat comment", async () => {
+test("Streamable HTTP: explicit SSE keep-alive heartbeat arrives immediately", async () => {
   const heartbeatWs = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-heartbeat-")),
   );
@@ -1234,7 +1232,7 @@ test("Streamable HTTP: explicit SSE keep-alive heartbeat comment", async () => {
   const sessionManager = new SessionManager(
     { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
     logger,
-    { sseKeepAliveMs: 25 },
+    { sseKeepAliveMs: 60_000 },
   );
   const server = createHttpServer(cfg, sessionManager, logger);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -1266,7 +1264,8 @@ test("Streamable HTTP: explicit SSE keep-alive heartbeat comment", async () => {
     await initRes.text();
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2000);
+    const timeout = setTimeout(() => controller.abort(), 1500);
+    const started = Date.now();
     const streamRes = await fetch(baseUrl, {
       method: "GET",
       headers: {
@@ -1290,7 +1289,10 @@ test("Streamable HTTP: explicit SSE keep-alive heartbeat comment", async () => {
     } finally {
       clearTimeout(timeout);
     }
-    assert.ok(received.includes(": keepalive"), `missing keepalive heartbeat: ${received}`);
+    assert.ok(
+      received.includes(": keepalive") && Date.now() - started < 1000,
+      `missing immediate keepalive heartbeat: ${received}`,
+    );
     await reader.cancel().catch(() => undefined);
     controller.abort();
   } finally {
@@ -1302,5 +1304,93 @@ test("Streamable HTTP: explicit SSE keep-alive heartbeat comment", async () => {
     await bgJobManager.killAll();
     await processRegistry.shutdownAll();
     await fs.rm(heartbeatWs, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("Streamable HTTP: Gemini JSON handshake and Accept normalization", async () => {
+  const geminiWs = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-gemini-")));
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(geminiWs, {
+    allowedHosts: new Set(["127.0.0.1"]),
+  });
+  const pathJail = new PathJail(cfg);
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    const initPayload = {
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: { roots: { listChanged: true }, sampling: {} },
+        clientInfo: { name: "mcp", version: "0.1.0" },
+      },
+    };
+    const initRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(initPayload),
+    });
+    assert.equal(initRes.status, 200);
+    assert.ok(initRes.headers.get("content-type")?.includes("application/json"));
+    const sessionId = initRes.headers.get("mcp-session-id");
+    assert.ok(sessionId);
+    const initBody = JSON.parse(await initRes.text());
+    assert.equal(initBody.result.protocolVersion, "2025-11-25");
+    assert.equal(initBody.result.serverInfo.name, "local-coding-mcp");
+
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "mcp-session-id": sessionId,
+    };
+    const notifRes = await fetch(baseUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.ok(notifRes.status === 202 || notifRes.status === 200);
+
+    const listRes = await fetch(baseUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.headers.get("content-type")?.includes("application/json"));
+    const listBody = JSON.parse(await listRes.text());
+    assert.ok(listBody.result.tools.length >= 10);
+
+    // Gemini's initialize retries ~1s apart create new sessions; both must succeed.
+    const retryRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "*/*" },
+      body: JSON.stringify({ ...initPayload, id: 1 }),
+    });
+    assert.equal(retryRes.status, 200);
+    assert.ok(retryRes.headers.get("content-type")?.includes("application/json"));
+    assert.ok(retryRes.headers.get("mcp-session-id"));
+  } finally {
+    await new Promise<void>((r) => {
+      server.close(() => r());
+      server.closeAllConnections?.();
+    });
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+    await fs.rm(geminiWs, { recursive: true, force: true }).catch(() => undefined);
   }
 });

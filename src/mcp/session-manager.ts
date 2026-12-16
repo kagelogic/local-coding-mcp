@@ -44,6 +44,9 @@ export class SessionManager {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => crypto.randomUUID(),
       keepAliveMs: this.sseKeepAliveMs,
+      // JSON responses on POST maximize compatibility with stricter MCP clients
+      // (e.g. Gemini Web) while retaining Streamable HTTP GET SSE notifications.
+      enableJsonResponse: true,
       onsessioninitialized: (sessionId) => {
         registeredId = sessionId;
         this.sessions.set(sessionId, {

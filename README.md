@@ -4,7 +4,7 @@ A local coding MCP server that exposes workspace file tools, ripgrep search, iso
 
 ## Features
 
-- Streamable HTTP MCP transport with stateful sessions, Host header validation, and an explicit 15-second SSE comment heartbeat (`keepAliveMs`) so long tool executions survive proxy/tunnel connections. No pure SSE-only transport is used.
+- Streamable HTTP MCP transport with stateful sessions, Host header validation, JSON responses on POST (`enableJsonResponse`) for stricter clients such as Gemini Web, and normalized `Accept` handling for `application/json` / `*/*` clients. GET SSE notification streams include an immediate initial `: keepalive` comment so proxies (including Cloudflare Tunnel) forward stream headers/bytes without waiting, plus an explicit 15-second periodic SSE heartbeat (`keepAliveMs`). No pure SSE-only transport is used.
 - Path-jailed filesystem tools (`read_file`, `list_dir`, `write_file`, `apply_patch`) with atomic per-file writes, optimistic SHA256 locking, and patch rollback on partial write failure.
 - Ripgrep-backed `grep_search` and `glob_files` with native Node.js glob fallback when `rg` is unavailable.
 - Foreground and background shell execution using isolated process groups, per-call `timeout_ms`, env sanitization, and orphan-process cleanup.

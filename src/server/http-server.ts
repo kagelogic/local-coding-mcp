@@ -50,6 +50,53 @@ function isAllowedHost(req: IncomingMessage, allowedHosts: ReadonlySet<string>):
   return host.length > 0 && allowedHosts.has(host);
 }
 
+export // Cloudflare Tunnel / edge proxies may hold response headers until the first body byte.
+// SSE handlers otherwise flush no bytes until the first event/keepalive tick, causing
+// clients to time out while opening the Streamable HTTP notification stream. Inject an
+// immediate SSE comment as soon as the transport flushes SSE headers.
+function installInitialSseHeartbeat(res: ServerResponse): void {
+  const originalWriteHead = res.writeHead.bind(res);
+  const originalFlushHeaders = res.flushHeaders.bind(res);
+  let isSseResponse = false;
+  let heartbeatSent = false;
+
+  res.writeHead = ((...args: Parameters<ServerResponse["writeHead"]>) => {
+    for (const arg of args.slice(1)) {
+      if (typeof arg === "object" && arg !== null && !Array.isArray(arg)) {
+        for (const [key, value] of Object.entries(arg as Record<string, unknown>)) {
+          if (
+            key.toLowerCase() === "content-type" &&
+            typeof value === "string" &&
+            value.includes("text/event-stream")
+          ) {
+            isSseResponse = true;
+          }
+        }
+      }
+    }
+    return originalWriteHead(...args);
+  }) as ServerResponse["writeHead"];
+
+  res.flushHeaders = () => {
+    originalFlushHeaders();
+    if (isSseResponse && !heartbeatSent && !res.writableEnded) {
+      heartbeatSent = true;
+      res.write(": keepalive\n\n");
+    }
+  };
+}
+
+function normalizePostAcceptHeader(req: IncomingMessage): void {
+  if (req.method !== "POST") return;
+  const raw = req.headers.accept;
+  const accept = typeof raw === "string" ? raw.toLowerCase() : "";
+  // JSON response mode plus Streamable HTTP requires both media types per the SDK,
+  // but stricter clients (Gemini Web) send only application/json, */*, or no Accept.
+  if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+    req.headers.accept = "application/json, text/event-stream";
+  }
+}
+
 export function parseRequestPathname(rawUrl: string | undefined): string {
   const url = new URL(rawUrl && rawUrl.length > 0 ? rawUrl : "/", "http://localhost");
   return url.pathname.replace(/\/+$/, "") || "/";
@@ -142,6 +189,9 @@ export function createHttpServer(
       typeof sessionIdHeader === "string" && sessionIdHeader.trim().length > 0
         ? sessionIdHeader.trim()
         : undefined;
+
+    normalizePostAcceptHeader(req);
+    installInitialSseHeartbeat(res);
 
     try {
       if (req.method === "POST") {
