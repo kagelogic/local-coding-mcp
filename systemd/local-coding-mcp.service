@@ -1,0 +1,17 @@
+[Unit]
+Description=Local Coding MCP Server (Streamable HTTP)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/local-coding-mcp
+EnvironmentFile=%h/local-coding-mcp/.env
+ExecStart=/usr/bin/env node %h/local-coding-mcp/dist/index.js
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=15
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

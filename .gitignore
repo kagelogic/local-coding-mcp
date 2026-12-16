@@ -1,0 +1,14 @@
+# Runtime secrets & local overrides
+.env
+.env.*
+!.env.example
+
+# Ephemeral workspace / agent handoff state
+.agent/
+
+# Dependencies & build output
+node_modules/
+dist/
+
+# Logs
+*.log
