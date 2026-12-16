@@ -1394,3 +1394,201 @@ test("Streamable HTTP: Gemini JSON handshake and Accept normalization", async ()
     await fs.rm(geminiWs, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test("Streamable HTTP: stale initialize headers and unknown DELETE recover for Gemini", async () => {
+  const recoveryWs = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-recover-")));
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(recoveryWs, {
+    allowedHosts: new Set(["127.0.0.1"]),
+  });
+  const pathJail = new PathJail(cfg);
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    const initPayload = {
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "gemini-recover", version: "0.1.0" },
+      },
+    };
+    const baselineRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(initPayload),
+    });
+    assert.equal(baselineRes.status, 200);
+    const baselineSid = baselineRes.headers.get("mcp-session-id");
+    assert.ok(baselineSid);
+    assert.equal((await parseSseOrJson(baselineRes)).result.serverInfo.name, "local-coding-mcp");
+
+    const staleSid = "00000000-0000-4000-8000-000000000000";
+    const staleInitRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "mcp-session-id": staleSid,
+      },
+      body: JSON.stringify({ ...initPayload, id: 1 }),
+    });
+    assert.equal(staleInitRes.status, 200);
+    assert.ok(staleInitRes.headers.get("content-type")?.includes("application/json"));
+    const staleInitSid = staleInitRes.headers.get("mcp-session-id");
+    assert.ok(staleInitSid && staleInitSid !== staleSid);
+    assert.equal((await parseSseOrJson(staleInitRes)).result.serverInfo.name, "local-coding-mcp");
+
+    const existingInitRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "mcp-session-id": baselineSid,
+      },
+      body: JSON.stringify({ ...initPayload, id: 2 }),
+    });
+    assert.equal(existingInitRes.status, 200);
+    const existingInitSid = existingInitRes.headers.get("mcp-session-id");
+    assert.ok(existingInitSid && existingInitSid !== baselineSid);
+    await existingInitRes.text();
+
+    const unknownDeleteRes = await fetch(baseUrl, {
+      method: "DELETE",
+      headers: { "mcp-session-id": staleSid },
+    });
+    assert.equal(unknownDeleteRes.status, 200);
+    assert.equal(await unknownDeleteRes.text(), "");
+
+    const unknownPostRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "mcp-session-id": staleSid,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} }),
+    });
+    assert.equal(unknownPostRes.status, 404);
+    const unknownBody = await unknownPostRes.json();
+    assert.equal(unknownBody.error.code, -32001);
+  } finally {
+    await new Promise<void>((r) => {
+      server.close(() => r());
+      server.closeAllConnections?.();
+    });
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+    await fs.rm(recoveryWs, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("Streamable HTTP: GET SSE reconnect replaces active standalone stream", async () => {
+  const reconnectWs = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-sse-")));
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(reconnectWs, {
+    allowedHosts: new Set(["127.0.0.1"]),
+  });
+  const pathJail = new PathJail(cfg);
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  const openSse = (sessionId: string) =>
+    fetch(baseUrl, {
+      method: "GET",
+      headers: { Accept: "text/event-stream", "mcp-session-id": sessionId },
+    });
+  const readFirstChunk = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+    const chunk = await reader.read();
+    assert.ok(!chunk.done);
+    return new TextDecoder().decode(chunk.value);
+  };
+
+  try {
+    const initRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 0,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "gemini-sse", version: "0.1.0" },
+        },
+      }),
+    });
+    const sessionId = initRes.headers.get("mcp-session-id");
+    assert.ok(sessionId);
+    await initRes.text();
+
+    const stream1 = await openSse(sessionId);
+    assert.equal(stream1.status, 200);
+    const reader1 = stream1.body?.getReader();
+    assert.ok(reader1);
+    assert.ok((await readFirstChunk(reader1)).includes(": keepalive"));
+
+    // A quick reconnect arrives while the previous standalone SSE stream is still mapped.
+    const stream2 = await openSse(sessionId);
+    assert.equal(stream2.status, 200);
+    const reader2 = stream2.body?.getReader();
+    assert.ok(reader2);
+    assert.ok((await readFirstChunk(reader2)).includes(": keepalive"));
+
+    const stream1Closed = await Promise.race([
+      reader1.read().then((r) => r.done),
+      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 1000)),
+    ]);
+    assert.equal(stream1Closed, true);
+
+    await reader2.cancel().catch(() => undefined);
+    const stream3 = await openSse(sessionId);
+    assert.equal(stream3.status, 200);
+    const reader3 = stream3.body?.getReader();
+    assert.ok(reader3);
+    assert.ok((await readFirstChunk(reader3)).includes(": keepalive"));
+    await reader3.cancel().catch(() => undefined);
+
+    const deleteRes = await fetch(baseUrl, {
+      method: "DELETE",
+      headers: { "mcp-session-id": sessionId },
+    });
+    assert.equal(deleteRes.status, 200);
+  } finally {
+    await new Promise<void>((r) => {
+      server.close(() => r());
+      server.closeAllConnections?.();
+    });
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+    await fs.rm(reconnectWs, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

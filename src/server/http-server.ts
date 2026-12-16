@@ -207,18 +207,10 @@ export function createHttpServer(
           return;
         }
 
-        if (sessionId) {
-          const existing = sessionManager.get(sessionId);
-          if (!existing) {
-            sendJson(res, 404, {
-              jsonrpc: "2.0",
-              error: { code: -32001, message: "Session not found or expired" },
-              id: null,
-            });
-            return;
-          }
-          await existing.transport.handleRequest(req, res, parsedBody);
-        } else if (isInitializeRequest(parsedBody)) {
+        // Always create a fresh session for initialize, ignoring any stale/retired
+        // mcp-session-id header. Stricter clients (Gemini / MCP Java SDK) treat 400/404
+        // on an initialize retry carrying a session header as fatal session loss.
+        if (isInitializeRequest(parsedBody)) {
           let created: Awaited<ReturnType<SessionManager["createSession"]>>;
           try {
             created = await sessionManager.createSession();
@@ -242,6 +234,17 @@ export function createHttpServer(
               await created.server.close().catch(() => undefined);
             }
           }
+        } else if (sessionId) {
+          const existing = sessionManager.get(sessionId);
+          if (!existing) {
+            sendJson(res, 404, {
+              jsonrpc: "2.0",
+              error: { code: -32001, message: "Session not found or expired" },
+              id: null,
+            });
+            return;
+          }
+          await existing.transport.handleRequest(req, res, parsedBody);
         } else {
           sendJson(res, 400, {
             jsonrpc: "2.0",
@@ -260,8 +263,20 @@ export function createHttpServer(
         }
         const existing = sessionManager.get(sessionId);
         if (!existing) {
+          if (req.method === "DELETE") {
+            // DELETE is idempotent: a stale client closing an already-gone session
+            // must not receive 404, which triggers session invalidation in some clients.
+            res.writeHead(200, { "Content-Length": 0, "Cache-Control": "no-store" });
+            res.end();
+            return;
+          }
           sendJson(res, 404, { error: "Session not found or expired" });
           return;
+        }
+        if (req.method === "GET") {
+          // Replace any previous standalone SSE stream before opening a new one so
+          // quick reconnects after a dropped stream do not fail with 409 Conflict.
+          existing.transport.closeStandaloneSSEStream();
         }
         await existing.transport.handleRequest(req, res);
       } else {
