@@ -1,6 +1,6 @@
 {
   "name": "local-coding-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local coding MCP server with workspace file tools, ripgrep search, isolated shell jobs, lazy skills, and Cloudflare Tunnel over Streamable HTTP.",
   "keywords": [
     "mcp",

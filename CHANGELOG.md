@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
+### Features
+
+- add changelog and automated semantic release (248d301)
+
+### Fixes
+
+- **ci:** install ripgrep in CI and CD workflows (945932d)
+
 ## [1.0.0] - 2026-12-16
 
 ### Features
