@@ -6,9 +6,10 @@
 # Ephemeral workspace / agent handoff state
 .agent/
 
-# Dependencies & build output
+# Dependencies, build output & test coverage
 node_modules/
 dist/
+coverage/
 
 # Logs
 *.log

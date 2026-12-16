@@ -1,10 +1,10 @@
-import fs from "node:fs";
+import type fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { AppConfig } from "../../config/env.js";
-import type { PathJail } from "../../security/path-jail.js";
+import { PathJail } from "../../security/path-jail.js";
 import type { Logger } from "../../utils/logger.js";
 
 const SKILL_FILENAME = "SKILL.md";
@@ -89,8 +89,8 @@ function foldBlockLines(lines: readonly string[], style: "|" | ">"): string {
 }
 
 /**
- * Mem-parse YAML frontmatter dan body Markdown dari SKILL.md secara deterministik
- * tanpa dependensi eksternal (mendukung scalar ber-quote, block scalar | / >, dan metadata nested).
+ * Deterministically parses YAML frontmatter and Markdown body from SKILL.md
+ * without external dependencies (supports quoted scalars, | / > block scalars, and nested metadata).
  */
 export function parseSkillMarkdown(rawContent: string): ParsedSkillMarkdown {
   const withoutBom = rawContent.startsWith("\uFEFF") ? rawContent.slice(1) : rawContent;
@@ -98,7 +98,7 @@ export function parseSkillMarkdown(rawContent: string): ParsedSkillMarkdown {
   const lines = normalized.split("\n");
 
   if (lines[0]?.trim() !== "---") {
-    throw new Error("SKILL.md wajib diawali blok YAML frontmatter '---' pada baris pertama");
+    throw new Error("SKILL.md must start with a YAML frontmatter block '---' on the first line");
   }
 
   let closingIdx = -1;
@@ -111,11 +111,14 @@ export function parseSkillMarkdown(rawContent: string): ParsedSkillMarkdown {
   }
 
   if (closingIdx === -1) {
-    throw new Error("Blok YAML frontmatter '---' pada SKILL.md tidak ditutup");
+    throw new Error("YAML frontmatter block '---' in SKILL.md is not closed");
   }
 
   const fmLines = lines.slice(1, closingIdx);
-  const body = lines.slice(closingIdx + 1).join("\n").trim();
+  const body = lines
+    .slice(closingIdx + 1)
+    .join("\n")
+    .trim();
 
   const rawData: Record<string, unknown> = {};
   const metadataMap: Record<string, string> = {};
@@ -213,7 +216,7 @@ export function parseSkillMarkdown(rawContent: string): ParsedSkillMarkdown {
     const details = parsed.error.issues
       .map((issue) => `${issue.path.join(".") || "frontmatter"}: ${issue.message}`)
       .join("; ");
-    throw new Error(`Frontmatter SKILL.md tidak valid: ${details}`);
+    throw new Error(`Invalid SKILL.md frontmatter: ${details}`);
   }
 
   return {
@@ -240,11 +243,10 @@ function isDeniedSkill(skillName: string, deniedPatterns: ReadonlySet<string>): 
 function createDiscoveredSkill(
   frontmatter: z.infer<typeof frontmatterSchema>,
   canonicalSkillDir: string,
-  canonicalSkillMd: string
+  canonicalSkillMd: string,
 ): DiscoveredSkill {
   const metaAutoInvoke = frontmatter.metadata?.["opencode/autoinvoke"]?.toLowerCase();
-  const autoInvoke =
-    frontmatter["disable-model-invocation"] !== true && metaAutoInvoke !== "false";
+  const autoInvoke = frontmatter["disable-model-invocation"] !== true && metaAutoInvoke !== "false";
 
   return {
     name: frontmatter.name,
@@ -264,12 +266,12 @@ export class SkillRegistry {
   constructor(
     private readonly config: AppConfig,
     private readonly pathJail: PathJail,
-    private readonly logger: Logger
+    private readonly logger: Logger,
   ) {}
 
   /**
-   * Memindai katalog skill secara malas (hanya saat action=list dipanggil),
-   * dengan prioritas direktori berikutnya menimpa direktori sebelumnya.
+   * Lazily scans the skill catalog (only when action=list is requested),
+   * with later directories overriding earlier ones by precedence.
    */
   async discover(): Promise<readonly DiscoveredSkill[]> {
     const nextCatalog = new Map<string, DiscoveredSkill>();
@@ -317,8 +319,8 @@ export class SkillRegistry {
   }
 
   /**
-   * Memuat metadata satu skill langsung dari direktori skill berprioritas
-   * tertinggi tanpa memindai seluruh katalog.
+   * Loads a single skill's metadata directly from the highest-priority
+   * skill directory without scanning the entire catalog.
    */
   async resolve(name: string): Promise<DiscoveredSkill | undefined> {
     if (!SKILL_NAME_REGEX.test(name)) return undefined;
@@ -382,11 +384,12 @@ export class SkillRegistry {
   }
 
   /**
-   * Mengumpulkan daftar file pendukung di dalam baseDir skill secara iteratif (BFS),
-   * tervalidasi PathJail, dan mengecualikan SKILL.md.
+   * Collects supporting files inside the skill baseDir iteratively (BFS),
+   * validated by PathJail and confined to the skill directory, excluding SKILL.md.
    */
   async listFiles(skill: DiscoveredSkill): Promise<string[]> {
-    const collected: string[] = [];
+    const collected = new Set<string>();
+    const visitedDirs = new Set<string>([skill.baseDir]);
     const queue: string[] = [skill.baseDir];
 
     while (queue.length > 0) {
@@ -414,6 +417,9 @@ export class SkillRegistry {
           continue;
         }
 
+        if (canonical !== skill.baseDir && !canonical.startsWith(skill.baseDir + path.sep)) {
+          continue;
+        }
         if (canonical === skill.skillMdPath) continue;
 
         let st: fs.Stats;
@@ -424,21 +430,23 @@ export class SkillRegistry {
         }
 
         if (st.isDirectory()) {
-          queue.push(canonical);
+          if (!visitedDirs.has(canonical)) {
+            visitedDirs.add(canonical);
+            queue.push(canonical);
+          }
         } else if (st.isFile()) {
-          collected.push(canonical);
+          collected.add(canonical);
         }
       }
     }
 
-    collected.sort((a, b) => a.localeCompare(b));
-    return collected;
+    return Array.from(collected).sort((a, b) => a.localeCompare(b));
   }
 
   /**
-   * Urutan prioritas terendah -> tertinggi (selaras OpenCode v2):
-   * 1. SKILL_GLOBAL_DIRS (berurutan)
-   * 2. WORKSPACE_ROOTS (dari root sekunder ke primary root) x SKILL_DIRS (berurutan)
+   * Precedence order from lowest to highest (aligns with OpenCode v2):
+   * 1. SKILL_GLOBAL_DIRS (in order)
+   * 2. WORKSPACE_ROOTS (from secondary root to primary root) x SKILL_DIRS (in order)
    */
   private buildPrecedenceSearchDirs(): string[] {
     const ordered: string[] = [];
@@ -455,7 +463,7 @@ export class SkillRegistry {
       }
     }
 
-    // Pertahankan kemunculan terakhir (prioritas tertinggi) bila ada path duplikat
+    // Keep the last occurrence (highest priority) when paths are duplicated
     const dedupedReversed: string[] = [];
     const seen = new Set<string>();
     for (let i = ordered.length - 1; i >= 0; i--) {
@@ -471,13 +479,13 @@ export class SkillRegistry {
 
 function buildSkillListText(skills: readonly DiscoveredSkill[]): string {
   if (skills.length === 0) {
-    return "(tidak ada skill terpasang di direktori konfigurasi)";
+    return "(no skills installed in the configured directories)";
   }
 
   return skills
     .map(
       (skill) =>
-        `- ${skill.name}${skill.autoInvoke ? "" : ' [autoinvoke="false"]'}: ${skill.description}`
+        `- ${skill.name}${skill.autoInvoke ? "" : ' [autoinvoke="false"]'}: ${skill.description}`,
     )
     .join("\n");
 }
@@ -485,10 +493,10 @@ function buildSkillListText(skills: readonly DiscoveredSkill[]): string {
 export function registerSkillTool(
   server: McpServer,
   config: AppConfig,
-  pathJail: PathJail,
-  logger: Logger
+  logger: Logger,
 ): SkillRegistry {
-  const registry = new SkillRegistry(config, pathJail, logger);
+  const skillPathJail = new PathJail(config, { extraRoots: config.skillGlobalDirs });
+  const registry = new SkillRegistry(config, skillPathJail, logger);
 
   const SKILL_TOOL_DESCRIPTION =
     'Load a specialized skill\'s instructions and resources into the current conversation when the task at hand matches its description. Use action="list" to browse available skills; skills marked autoinvoke="false" require an explicit user request.';
@@ -503,13 +511,13 @@ export function registerSkillTool(
           .enum(["load", "list"])
           .optional()
           .describe(
-            'list = pindai dan tampilkan katalog skill saat ini; load (default) = muat satu skill berdasarkan name'
+            "list = scan and display the current skill catalog; load (default) = load one skill by name",
           ),
         name: z
           .string()
           .min(1)
           .optional()
-          .describe("Nama skill dari katalog (wajib untuk action=load)"),
+          .describe("Skill name from the catalog (required for action=load)"),
       },
       annotations: {
         readOnlyHint: true,
@@ -536,7 +544,9 @@ export function registerSkillTool(
       if (!normalizedName) {
         return {
           isError: true,
-          content: [{ type: "text", text: "skill error: parameter 'name' wajib diisi untuk action=load." }],
+          content: [
+            { type: "text", text: "skill error: parameter 'name' is required for action=load." },
+          ],
         };
       }
 
@@ -546,7 +556,7 @@ export function registerSkillTool(
           content: [
             {
               type: "text",
-              text: `skill error: nama skill "${normalizedName}" tidak valid (format: ^[a-z0-9]+(-[a-z0-9]+)*$).`,
+              text: `skill error: skill name "${normalizedName}" is invalid (format: ^[a-z0-9]+(-[a-z0-9]+)*$).`,
             },
           ],
         };
@@ -558,7 +568,7 @@ export function registerSkillTool(
           content: [
             {
               type: "text",
-              text: `skill error: skill "${normalizedName}" diblokir oleh kebijakan SKILL_DENIED_NAMES.`,
+              text: `skill error: skill "${normalizedName}" is blocked by the SKILL_DENIED_NAMES policy.`,
             },
           ],
         };
@@ -578,10 +588,10 @@ export function registerSkillTool(
       }
 
       try {
-        const canonicalSkillMd = await pathJail.resolveSafePath(skill.skillMdPath);
+        const canonicalSkillMd = await skillPathJail.resolveSafePath(skill.skillMdPath);
         const st = await fsp.stat(canonicalSkillMd);
         if (!st.isFile()) {
-          throw new Error(`"${canonicalSkillMd}" bukan file reguler.`);
+          throw new Error(`"${canonicalSkillMd}" is not a regular file.`);
         }
 
         const rawMarkdown = await fsp.readFile(canonicalSkillMd, "utf8");
@@ -618,12 +628,12 @@ export function registerSkillTool(
           content: [
             {
               type: "text",
-              text: `skill error: gagal memuat "${normalizedName}": ${err instanceof Error ? err.message : String(err)}`,
+              text: `skill error: failed to load "${normalizedName}": ${err instanceof Error ? err.message : String(err)}`,
             },
           ],
         };
       }
-    }
+    },
   );
 
   return registry;

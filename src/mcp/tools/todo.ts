@@ -15,19 +15,19 @@ export function registerTodoTool(server: McpServer): void {
     {
       title: "Session Todo Tracker",
       description:
-        "Menyimpan dan membaca daftar rencana tugas (working memory) selama sesi coding berlangsung.",
+        "Store and read a task plan (working memory) for the duration of a coding session.",
       inputSchema: {
-        action: z.enum(["read", "replace"]).describe("read untuk membaca, replace untuk memperbarui daftar"),
+        action: z.enum(["read", "replace"]).describe("read to get the list, replace to update it"),
         items: z
           .array(
             z.object({
               id: z.string().min(1),
               content: z.string().min(1),
               status: z.enum(["pending", "in_progress", "completed", "cancelled"]),
-            })
+            }),
           )
           .optional()
-          .describe("Daftar todo lengkap saat action=replace"),
+          .describe("Complete todo list for action=replace"),
       },
       annotations: {
         readOnlyHint: true,
@@ -41,18 +41,18 @@ export function registerTodoTool(server: McpServer): void {
         if (!items) {
           return {
             isError: true,
-            content: [{ type: "text", text: "Error: items wajib diisi saat action=replace." }],
+            content: [{ type: "text", text: "Error: items is required for action=replace." }],
           };
         }
         todos = items.map((item) => ({ ...item }));
       }
 
       if (todos.length === 0) {
-        return { content: [{ type: "text", text: "(daftar todo kosong)" }] };
+        return { content: [{ type: "text", text: "(todo list is empty)" }] };
       }
 
       const rendered = todos.map((t) => `[${t.status}] (${t.id}) ${t.content}`).join("\n");
       return { content: [{ type: "text", text: rendered }] };
-    }
+    },
   );
 }

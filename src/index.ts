@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { loadConfig } from "./config/env.js";
 import { SessionManager } from "./mcp/session-manager.js";
 import { BackgroundJobManager } from "./mcp/tools/shell.js";
@@ -20,13 +21,13 @@ async function main(): Promise<void> {
 
   const sessionManager = new SessionManager(
     { config, pathJail, fileLock, processRegistry, bgJobManager, logger },
-    logger
+    logger,
   );
 
   const httpServer = createHttpServer(config, sessionManager, logger);
 
   let shuttingDown = false;
-  const shutdown = async (signal: string): Promise<void> => {
+  const shutdown = async (signal: string, exitCode = 0): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info("Graceful shutdown started", { signal });
@@ -43,7 +44,7 @@ async function main(): Promise<void> {
     await processRegistry.shutdownAll();
 
     logger.info("Graceful shutdown complete");
-    process.exit(0);
+    process.exit(exitCode);
   };
 
   process.once("SIGINT", () => void shutdown("SIGINT"));
@@ -54,13 +55,26 @@ async function main(): Promise<void> {
     });
   });
 
-  httpServer.listen(config.port, config.host, () => {
-    logger.info("Local Coding MCP Server listening", {
-      url: `http://${config.host}:${config.port}${config.mcpEndpointPath}`,
-      clientAutoApproveHint: config.clientAutoApproveHint,
-      workspaceRoots: config.workspaceRoots,
+  await new Promise<void>((resolve, reject) => {
+    const onListenError = (err: Error) => {
+      reject(err);
+    };
+    httpServer.once("error", onListenError);
+    httpServer.listen(config.port, config.host, () => {
+      httpServer.off("error", onListenError);
+      logger.info("Local Coding MCP Server listening", {
+        url: `http://${config.host}:${config.port}${config.mcpEndpointPath}`,
+        clientAutoApproveHint: config.clientAutoApproveHint,
+        workspaceRoots: config.workspaceRoots,
+      });
+      tunnelManager.start();
+      resolve();
     });
-    tunnelManager.start();
+  });
+
+  httpServer.on("error", (err) => {
+    logger.error("HTTP server runtime error", { error: err.message });
+    void shutdown("HTTP_SERVER_ERROR", 1);
   });
 }
 
@@ -71,7 +85,7 @@ void main().catch((err) => {
       level: "error",
       msg: "Fatal startup error",
       error: err instanceof Error ? err.message : String(err),
-    })}\n`
+    })}\n`,
   );
   process.exit(1);
 });

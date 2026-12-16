@@ -1,8 +1,10 @@
+import fsp from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { AppConfig } from "../config/env.js";
 import type { SessionManager } from "../mcp/session-manager.js";
 import type { Logger } from "../utils/logger.js";
+import { ASSETS_URL_PREFIX, resolveIconAsset } from "./icons.js";
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -42,17 +44,33 @@ function sendJson(res: ServerResponse, statusCode: number, body: Record<string, 
   res.end(payload);
 }
 
+function isAllowedHost(req: IncomingMessage, allowedHosts: ReadonlySet<string>): boolean {
+  const rawHost = req.headers.host;
+  const host = typeof rawHost === "string" ? rawHost.trim().toLowerCase() : "";
+  return host.length > 0 && allowedHosts.has(host);
+}
+
+export function parseRequestPathname(rawUrl: string | undefined): string {
+  const url = new URL(rawUrl && rawUrl.length > 0 ? rawUrl : "/", "http://localhost");
+  return url.pathname.replace(/\/+$/, "") || "/";
+}
+
 export function createHttpServer(
   config: AppConfig,
   sessionManager: SessionManager,
-  logger: Logger
+  logger: Logger,
 ): http.Server {
   const server = http.createServer(async (req, res) => {
     const startedAt = Date.now();
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    let pathname: string;
+    try {
+      pathname = parseRequestPathname(req.url);
+    } catch {
+      sendJson(res, 400, { error: "Bad Request" });
+      return;
+    }
 
-    // Healthcheck khusus loopback internal (systemd/docker) tanpa memaparkan info ke publik
+    // Internal loopback healthcheck (systemd/docker) without exposing info publicly
     if (pathname === "/healthz" && req.method === "GET") {
       const remote = req.socket.remoteAddress ?? "";
       const isDirectLoopback =
@@ -66,15 +84,55 @@ export function createHttpServer(
       return;
     }
 
+    if (pathname.startsWith(ASSETS_URL_PREFIX)) {
+      if (!isAllowedHost(req, config.allowedHosts)) {
+        sendJson(res, 403, { error: "Forbidden: Host header not allowed" });
+        return;
+      }
+      if (req.method !== "GET") {
+        res.setHeader("Allow", "GET");
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+
+      const fileName = pathname.slice(ASSETS_URL_PREFIX.length);
+      const asset = resolveIconAsset(fileName);
+      if (!asset) {
+        sendJson(res, 404, { error: "Not Found" });
+        return;
+      }
+
+      try {
+        const data = await fsp.readFile(asset.filePath);
+        res.writeHead(200, {
+          "Content-Type": asset.mimeType,
+          "Content-Length": data.byteLength,
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(data);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") {
+          sendJson(res, 404, { error: "Not Found" });
+          return;
+        }
+        logger.error("Failed to serve icon asset", {
+          file: asset.filePath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendJson(res, 500, { error: "Internal Server Error" });
+      }
+      return;
+    }
+
     if (pathname !== config.mcpEndpointPath) {
       sendJson(res, 404, { error: "Not Found" });
       return;
     }
 
-    // Validasi Host header untuk mencegah DNS rebinding
-    const rawHost = req.headers.host;
-    const host = typeof rawHost === "string" ? rawHost.trim().toLowerCase() : "";
-    if (!host || !config.allowedHosts.has(host)) {
+    // Validate the Host header to prevent DNS rebinding
+    if (!isAllowedHost(req, config.allowedHosts)) {
       sendJson(res, 403, { error: "Forbidden: Host header not allowed" });
       return;
     }
@@ -111,7 +169,7 @@ export function createHttpServer(
           }
           await existing.transport.handleRequest(req, res, parsedBody);
         } else if (isInitializeRequest(parsedBody)) {
-          let created;
+          let created: Awaited<ReturnType<SessionManager["createSession"]>>;
           try {
             created = await sessionManager.createSession();
           } catch (err) {
@@ -137,7 +195,10 @@ export function createHttpServer(
         } else {
           sendJson(res, 400, {
             jsonrpc: "2.0",
-            error: { code: -32000, message: "Bad Request: Missing mcp-session-id or initialize payload" },
+            error: {
+              code: -32000,
+              message: "Bad Request: Missing mcp-session-id or initialize payload",
+            },
             id: null,
           });
           return;
@@ -179,7 +240,7 @@ export function createHttpServer(
     }
   });
 
-  // Cegah slowloris tanpa memutus SSE stream jangka panjang; keepAliveTimeout > 90s Go net/http cloudflared pool
+  // Prevent slowloris without breaking long-lived SSE streams; keepAliveTimeout > 90s Go net/http cloudflared pool
   server.headersTimeout = 15_000;
   server.keepAliveTimeout = 120_000;
   server.requestTimeout = 0;

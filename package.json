@@ -1,24 +1,66 @@
 {
   "name": "local-coding-mcp",
   "version": "1.0.0",
+  "description": "Local coding MCP server with workspace file tools, ripgrep search, isolated shell jobs, lazy skills, and Cloudflare Tunnel over Streamable HTTP.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "local-coding",
+    "ai-agent",
+    "coding-assistant",
+    "filesystem",
+    "shell",
+    "ripgrep",
+    "skills",
+    "cloudflare-tunnel",
+    "streamable-http",
+    "nodejs",
+    "typescript"
+  ],
+  "license": "MIT",
+  "author": "shukoilab",
   "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "local-coding-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    ".env.example",
+    "systemd"
+  ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && mkdir -p dist/assets && cp src/assets/*.png dist/assets/",
     "start": "node dist/index.js",
     "dev": "tsc -p tsconfig.json && node dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test tests/*.test.ts"
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "format": "biome format --write .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run lint && npm run typecheck && npm run build && npm test"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.17.0",
-    "dotenv": "^16.4.7",
-    "zod": "^3.24.2"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "dotenv": "^16.6.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/node": "^22.13.0",
-    "typescript": "^5.7.3"
+    "@vitest/coverage-v8": "^5.1.2",
+    "typescript": "^5.7.3",
+    "vitest": "^5.1.2"
   }
 }

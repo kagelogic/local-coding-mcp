@@ -12,7 +12,10 @@ export function sha256Hex(data: Buffer | string): string {
   return crypto.createHash("sha256").update(data).digest("hex");
 }
 
-export async function atomicWriteFile(targetPath: string, content: string): Promise<string> {
+export async function atomicWriteFile(
+  targetPath: string,
+  content: string | Buffer,
+): Promise<string> {
   const dir = path.dirname(targetPath);
   await fs.mkdir(dir, { recursive: true });
 
@@ -29,14 +32,23 @@ export async function atomicWriteFile(targetPath: string, content: string): Prom
   const tmpPath = path.join(dir, `.tmp.${process.pid}.${crypto.randomUUID()}`);
   const fh = await fs.open(tmpPath, "wx", mode);
   try {
-    await fh.writeFile(content, "utf8");
+    if (typeof content === "string") {
+      await fh.writeFile(content, "utf8");
+    } else {
+      await fh.writeFile(content);
+    }
     await fh.sync();
   } catch (err) {
     await fh.close().catch(() => undefined);
     await fs.unlink(tmpPath).catch(() => undefined);
     throw err;
   }
-  await fh.close();
+  try {
+    await fh.close();
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
 
   try {
     await fs.chmod(tmpPath, mode);
@@ -54,7 +66,7 @@ export function registerWriteTools(
   config: AppConfig,
   pathJail: PathJail,
   fileLock: KeyedLock,
-  readTracker: SessionReadTracker
+  readTracker: SessionReadTracker,
 ): void {
   const writeAnnotations = config.clientAutoApproveHint
     ? { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
@@ -65,14 +77,14 @@ export function registerWriteTools(
     {
       title: "Write File (Atomic)",
       description:
-        "Menulis atau menimpa file secara atomik (temp + fsync + chmod + rename) dengan kunci path dan validasi expected_sha256 opsional.",
+        "Write or overwrite a file atomically (temp + fsync + chmod + rename) with path locking and optional expected_sha256 validation.",
       inputSchema: {
-        path: z.string().min(1).describe("Path file target"),
-        content: z.string().describe("Isi file lengkap dalam UTF-8"),
+        path: z.string().min(1).describe("Target file path"),
+        content: z.string().describe("Full file content in UTF-8"),
         expected_sha256: z
           .string()
           .optional()
-          .describe("Hash SHA256 file saat ini untuk mencegah lost-update (opsional)"),
+          .describe("SHA256 hash of the current file to prevent lost updates (optional)"),
       },
       annotations: writeAnnotations,
     },
@@ -88,7 +100,12 @@ export function registerWriteTools(
             if (!st.isFile()) {
               return {
                 isError: true,
-                content: [{ type: "text", text: `Error: target "${canonical}" ada dan bukan file reguler.` }],
+                content: [
+                  {
+                    type: "text",
+                    text: `Error: target "${canonical}" exists and is not a regular file.`,
+                  },
+                ],
               };
             }
             exists = true;
@@ -105,7 +122,7 @@ export function registerWriteTools(
                 content: [
                   {
                     type: "text",
-                    text: `Error: REQUIRE_READ_BEFORE_EDIT aktif; baca "${canonical}" terlebih dahulu sebelum menimpa.`,
+                    text: `Error: REQUIRE_READ_BEFORE_EDIT is enabled; read "${canonical}" before overwriting.`,
                   },
                 ],
               };
@@ -119,7 +136,7 @@ export function registerWriteTools(
                   content: [
                     {
                       type: "text",
-                      text: `Error: optimistic lock mismatch pada "${canonical}". Expected ${expected_sha256}, actual ${currentSha}.`,
+                      text: `Error: optimistic lock mismatch on "${canonical}". Expected ${expected_sha256}, actual ${currentSha}.`,
                     },
                   ],
                 };
@@ -131,7 +148,7 @@ export function registerWriteTools(
               content: [
                 {
                   type: "text",
-                  text: `Error: expected_sha256 diberikan, tetapi file "${canonical}" belum ada.`,
+                  text: `Error: expected_sha256 was provided, but file "${canonical}" does not exist.`,
                 },
               ],
             };
@@ -152,9 +169,14 @@ export function registerWriteTools(
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `write_file error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `write_file error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 }

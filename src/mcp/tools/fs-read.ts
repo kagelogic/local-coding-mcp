@@ -22,18 +22,26 @@ export function registerReadTools(
   server: McpServer,
   config: AppConfig,
   pathJail: PathJail,
-  readTracker: SessionReadTracker
+  readTracker: SessionReadTracker,
 ): void {
   server.registerTool(
     "read_file",
     {
       title: "Read File",
       description:
-        "Membaca isi file di dalam workspace dengan paginasi baris opsional serta mengembalikan SHA256.",
+        "Read a file inside the workspace with optional line pagination and return its SHA256.",
       inputSchema: {
-        path: z.string().min(1).describe("Path file relatif terhadap workspace atau absolut di dalam root"),
-        start_line: z.number().int().min(1).optional().describe("Nomor baris awal (1-based, default 1)"),
-        limit: z.number().int().min(1).optional().describe("Jumlah maksimum baris yang dibaca"),
+        path: z
+          .string()
+          .min(1)
+          .describe("File path relative to the workspace or absolute within a root"),
+        start_line: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Starting line number (1-based, default 1)"),
+        limit: z.number().int().min(1).optional().describe("Maximum number of lines to read"),
       },
       annotations: READ_ANNOTATIONS,
     },
@@ -44,7 +52,7 @@ export function registerReadTools(
         if (!st.isFile()) {
           return {
             isError: true,
-            content: [{ type: "text", text: `Error: "${inputPath}" bukan file reguler.` }],
+            content: [{ type: "text", text: `Error: "${inputPath}" is not a regular file.` }],
           };
         }
 
@@ -76,21 +84,26 @@ export function registerReadTools(
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `read_file error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `read_file error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 
   server.registerTool(
     "list_dir",
     {
       title: "List Directory",
-      description: "Menampilkan isi direktori di dalam workspace secara terstruktur.",
+      description: "List directory contents inside the workspace in a structured format.",
       inputSchema: {
-        path: z.string().optional().describe("Direktori target (default: workspace root)"),
-        max_depth: z.number().int().min(1).optional().describe("Kedalaman maksimum"),
-        max_entries: z.number().int().min(1).optional().describe("Jumlah entri maksimum"),
+        path: z.string().optional().describe("Target directory (default: workspace root)"),
+        max_depth: z.number().int().min(1).optional().describe("Maximum depth"),
+        max_entries: z.number().int().min(1).optional().describe("Maximum number of entries"),
       },
       annotations: READ_ANNOTATIONS,
     },
@@ -101,7 +114,7 @@ export function registerReadTools(
         if (!st.isDirectory()) {
           return {
             isError: true,
-            content: [{ type: "text", text: `Error: "${target}" bukan direktori.` }],
+            content: [{ type: "text", text: `Error: "${target}" is not a directory.` }],
           };
         }
 
@@ -111,10 +124,6 @@ export function registerReadTools(
         let truncated = false;
 
         const walk = async (dir: string, depth: number): Promise<void> => {
-          if (entryLimit !== undefined && results.length >= entryLimit) {
-            truncated = true;
-            return;
-          }
           const dirents = await fs.readdir(dir, { withFileTypes: true });
           dirents.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -138,7 +147,7 @@ export function registerReadTools(
                 await pathJail.resolveSafePath(full);
                 results.push(`${rel}@`);
               } catch {
-                // Abaikan symlink yang mengarah ke luar jail atau dangling
+                // Ignore symlinks that point outside the jail or are dangling
               }
             } else {
               results.push(rel);
@@ -149,14 +158,19 @@ export function registerReadTools(
         await walk(target, 1);
         const header = `DIR: ${target} | ENTRIES: ${results.length}${truncated ? " (TRUNCATED)" : ""}`;
         return {
-          content: [{ type: "text", text: `${header}\n${results.join("\n") || "(kosong)"}` }],
+          content: [{ type: "text", text: `${header}\n${results.join("\n") || "(empty)"}` }],
         };
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `list_dir error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `list_dir error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 }

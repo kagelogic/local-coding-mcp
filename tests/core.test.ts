@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { after, before, test } from "node:test";
-import { type AppConfig, loadConfig } from "../dist/config/env.js";
-import { SessionManager } from "../dist/mcp/session-manager.js";
-import { BackgroundJobManager } from "../dist/mcp/tools/shell.js";
-import { parseSkillMarkdown } from "../dist/mcp/tools/skills.js";
-import { PathJail, PathJailError } from "../dist/security/path-jail.js";
-import { createHttpServer } from "../dist/server/http-server.js";
-import { KeyedLock } from "../dist/utils/keyed-lock.js";
-import { Logger } from "../dist/utils/logger.js";
-import { ProcessRegistry } from "../dist/utils/process-registry.js";
-import { TunnelManager } from "../dist/utils/tunnel-manager.js";
+import { afterAll as after, beforeAll as before, test } from "vitest";
+import { type AppConfig, loadConfig } from "../src/config/env.js";
+import { SessionManager } from "../src/mcp/session-manager.js";
+import { BackgroundJobManager } from "../src/mcp/tools/shell.js";
+import { parseSkillMarkdown } from "../src/mcp/tools/skills.js";
+import { PathJail, PathJailError } from "../src/security/path-jail.js";
+import { createHttpServer } from "../src/server/http-server.js";
+import { KeyedLock } from "../src/utils/keyed-lock.js";
+import { Logger } from "../src/utils/logger.js";
+import { ProcessRegistry } from "../src/utils/process-registry.js";
+import { TunnelManager } from "../src/utils/tunnel-manager.js";
 
 function makeTestConfig(workspaceRoot: string, overrides: Partial<AppConfig> = {}): AppConfig {
   return Object.freeze({
@@ -45,17 +46,57 @@ function makeTestConfig(workspaceRoot: string, overrides: Partial<AppConfig> = {
   });
 }
 
-async function parseSseOrJson(res: Response): Promise<any> {
+interface JsonRpcTestResponse {
+  result: {
+    isError?: boolean;
+    content: Array<{ type?: string; text: string }>;
+    tools: Array<{ name: string; description: string }>;
+    serverInfo: { icons?: unknown; [key: string]: unknown };
+    [key: string]: unknown;
+  };
+}
+
+async function parseSseOrJson(res: Response): Promise<JsonRpcTestResponse> {
   const ct = res.headers.get("content-type") ?? "";
   const text = await res.text();
   if (ct.includes("text/event-stream")) {
-    const dataLine = text
-      .split("\n")
-      .find((l) => l.startsWith("data: "));
+    const dataLine = text.split("\n").find((l) => l.startsWith("data: "));
     assert.ok(dataLine, `Expected SSE data line, got: ${text}`);
-    return JSON.parse(dataLine.slice(6));
+    return JSON.parse(dataLine.slice(6)) as JsonRpcTestResponse;
   }
-  return JSON.parse(text);
+  return JSON.parse(text) as JsonRpcTestResponse;
+}
+
+function rawHttpRequest(port: number, requestLine: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: "127.0.0.1", port }, () => {
+      socket.write(`${requestLine}\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+    });
+    socket.setEncoding("utf8");
+    let response = "";
+    socket.on("data", (chunk: string) => {
+      response += chunk;
+    });
+    socket.on("end", () => resolve(response));
+    socket.on("error", reject);
+  });
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitForPidGone(pid: number): Promise<boolean> {
+  for (let i = 0; i < 40; i++) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return !isPidAlive(pid);
 }
 
 let tmpRoot = "";
@@ -101,7 +142,7 @@ test("S2: HTTP server rejects disallowed Host header with 403", async () => {
   const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
   const sessionManager = new SessionManager(
     { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
-    logger
+    logger,
   );
   const server = createHttpServer(cfg, sessionManager, logger);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -111,6 +152,12 @@ test("S2: HTTP server rejects disallowed Host header with 403", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${addr.port}/mcp`, { method: "GET" });
     assert.equal(res.status, 403);
+
+    const malformedUrl = await rawHttpRequest(addr.port, "GET //[ HTTP/1.1");
+    assert.ok(
+      malformedUrl.startsWith("HTTP/1.1 400"),
+      `Expected 400 for malformed request URL, got: ${malformedUrl.slice(0, 120)}`,
+    );
   } finally {
     await sessionManager.closeAll();
     await bgJobManager.killAll();
@@ -147,7 +194,7 @@ test("S1, S4, S6: Full MCP Streamable HTTP lifecycle, tools, optimistic lock, an
   const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
   const sessionManager = new SessionManager(
     { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
-    logger
+    logger,
   );
 
   const server = createHttpServer(cfg, sessionManager, logger);
@@ -251,6 +298,10 @@ test("S1, S4, S6: Full MCP Streamable HTTP lifecycle, tools, optimistic lock, an
     assert.equal(patchBad.isError, true);
 
     // 5. list_dir, grep_search, glob_files, todo_manage (S1)
+    await fs.mkdir(path.join(tmpRoot, "tiny/empty"), { recursive: true });
+    const tinyListRes = await callTool(70, "list_dir", { path: "tiny", max_entries: 1 });
+    assert.ok(!tinyListRes.content[0].text.includes("TRUNCATED"));
+
     const listRes = await callTool(7, "list_dir", {});
     assert.ok(listRes.content[0].text.includes("hello.txt"));
 
@@ -274,6 +325,27 @@ test("S1, S4, S6: Full MCP Streamable HTTP lifecycle, tools, optimistic lock, an
     assert.equal(timeoutShell.isError, true);
     assert.ok(timeoutShell.content[0].text.includes("TIMEOUT"));
 
+    const orphanShell = await callTool(14, "run_shell", {
+      command: "sleep 30 >/dev/null 2>&1 & echo $!",
+    });
+    assert.ok(!orphanShell.isError);
+    const orphanMatch = orphanShell.content[0].text.match(/--- STDOUT ---\n(\d+)/);
+    assert.ok(orphanMatch, `Expected child pid in: ${orphanShell.content[0].text}`);
+    const orphanPid = Number(orphanMatch[1]);
+    try {
+      assert.equal(
+        await waitForPidGone(orphanPid),
+        true,
+        `Expected foreground descendant ${orphanPid} to be terminated`,
+      );
+    } finally {
+      try {
+        process.kill(orphanPid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+
     // 7. background job + shell_job list/kill (S6)
     const bgStart = await callTool(12, "run_shell", {
       command: "sleep 10",
@@ -292,6 +364,194 @@ test("S1, S4, S6: Full MCP Streamable HTTP lifecycle, tools, optimistic lock, an
     await bgJobManager.killAll();
     await processRegistry.shutdownAll();
     await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("apply_patch: rollback earlier files when a later file write fails", async () => {
+  const patchWs = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-patch-")));
+  const lockedDir = path.join(patchWs, "locked");
+  await fs.mkdir(lockedDir);
+  await fs.writeFile(path.join(patchWs, "a.txt"), "AAA\n", "utf8");
+  await fs.writeFile(path.join(lockedDir, "b.txt"), "BBB\n", "utf8");
+  await fs.chmod(lockedDir, 0o500);
+
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(patchWs, { allowedHosts: new Set(["127.0.0.1"]) });
+  const pathJail = new PathJail(cfg);
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    const initRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "patch-rollback-test", version: "1.0.0" },
+        },
+      }),
+    });
+    const sessionId = initRes.headers.get("mcp-session-id");
+    assert.ok(sessionId);
+    await parseSseOrJson(initRes);
+
+    const patchRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "mcp-session-id": sessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "apply_patch",
+          arguments: {
+            edits: [
+              { path: "a.txt", old_text: "AAA", new_text: "XXX" },
+              { path: "locked/b.txt", old_text: "BBB", new_text: "YYY" },
+            ],
+          },
+        },
+      }),
+    });
+    const patchBody = await parseSseOrJson(patchRes);
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    if (!isRoot) {
+      assert.equal(patchBody.result.isError, true);
+      assert.ok(patchBody.result.content[0].text.includes("rolled back 1 file(s)"));
+      assert.equal(await fs.readFile(path.join(patchWs, "a.txt"), "utf8"), "AAA\n");
+      assert.equal(await fs.readFile(path.join(lockedDir, "b.txt"), "utf8"), "BBB\n");
+    }
+  } finally {
+    await fs.chmod(lockedDir, 0o700).catch(() => undefined);
+    await new Promise<void>((r) => server.close(() => r()));
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+    await fs.rm(patchWs, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("PathJail: skillGlobalDirs are isolated from workspace tools but usable by skill tool", async () => {
+  const globalRoot = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-global-skills-")),
+  );
+  const globalSkillDir = path.join(globalRoot, "global-check");
+  await fs.mkdir(globalSkillDir, { recursive: true });
+  await fs.writeFile(
+    path.join(globalSkillDir, "SKILL.md"),
+    "---\nname: global-check\ndescription: Global skill\n---\nGLOBAL BODY\n",
+    "utf8",
+  );
+
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(tmpRoot, {
+    skillGlobalDirs: [globalRoot],
+    allowedHosts: new Set(["127.0.0.1"]),
+  });
+  const pathJail = new PathJail(cfg);
+  await assert.rejects(() => pathJail.resolveSafePath(globalSkillDir), PathJailError);
+  await assert.rejects(
+    () => pathJail.resolveSafePath(path.join(globalSkillDir, "SKILL.md")),
+    PathJailError,
+  );
+
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    const initRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "global-skill-test", version: "1.0.0" },
+        },
+      }),
+    });
+    const sessionId = initRes.headers.get("mcp-session-id");
+    assert.ok(sessionId);
+    await parseSseOrJson(initRes);
+
+    const hdr = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "mcp-session-id": sessionId,
+    };
+
+    const skillRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "skill", arguments: { name: "global-check" } },
+      }),
+    });
+    const skillBody = await parseSseOrJson(skillRes);
+    assert.ok(!skillBody.result.isError);
+    assert.ok(skillBody.result.content[0].text.includes("GLOBAL BODY"));
+
+    const readRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "read_file", arguments: { path: path.join(globalSkillDir, "SKILL.md") } },
+      }),
+    });
+    const readBody = await parseSseOrJson(readRes);
+    assert.equal(readBody.result.isError, true);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+    await fs.rm(globalRoot, { recursive: true, force: true }).catch(() => undefined);
   }
 });
 
@@ -321,7 +581,7 @@ test("TunnelManager: S1/S2/S4 lifecycle, env token passing, and ENOENT safety", 
   await fs.writeFile(
     mockBin,
     `#!/bin/bash\necho "$TUNNEL_TOKEN|$*" > "${tokenCaptureFile}"\nsleep 30\n`,
-    { mode: 0o755 }
+    { mode: 0o755 },
   );
 
   const validCfg = makeTestConfig(tmpRoot, {
@@ -383,7 +643,7 @@ test("Skills: parseSkillMarkdown handles block scalars, nested metadata, and val
   assert.equal(parsed.frontmatter.name, "pr-security-review");
   assert.equal(
     parsed.frontmatter.description,
-    "Review git diffs for security flaws. Use when auditing a PR."
+    "Review git diffs for security flaws. Use when auditing a PR.",
   );
   assert.equal(parsed.frontmatter.license, "MIT");
   assert.equal(parsed.frontmatter.metadata?.["opencode/autoinvoke"], "false");
@@ -392,7 +652,7 @@ test("Skills: parseSkillMarkdown handles block scalars, nested metadata, and val
 
   assert.throws(
     () => parseSkillMarkdown("---\nname: Invalid_Name\ndescription: x\n---\nbody"),
-    /Frontmatter SKILL\.md tidak valid/
+    /Invalid SKILL\.md frontmatter/,
   );
 });
 
@@ -414,7 +674,7 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
   const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
   const sessionManager = new SessionManager(
     { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
-    logger
+    logger,
   );
 
   try {
@@ -428,12 +688,12 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
     await fs.writeFile(
       path.join(claudeSkillDir, "SKILL.md"),
       "---\nname: deploy-check\ndescription: Legacy claude skill\n---\nOLD BODY\n",
-      "utf8"
+      "utf8",
     );
     await fs.writeFile(
       path.join(opencodeSkillDir, "SKILL.md"),
       "---\nname: deploy-check\ndescription: Canonical opencode skill\n---\nNEW OPENCODE BODY\n",
-      "utf8"
+      "utf8",
     );
     await fs.writeFile(path.join(opencodeSkillDir, "references/a.md"), "ref a", "utf8");
     await fs.writeFile(path.join(opencodeSkillDir, "references/b.md"), "ref b", "utf8");
@@ -442,13 +702,19 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
     // Escaping symlink inside skill dir must be excluded by PathJail
     await fs.symlink(outsideFile, path.join(opencodeSkillDir, "references/evil-link.txt"));
 
+    // Symlink loops/escapes inside the workspace root must still be rejected by skill containment
+    const workspaceSecret = path.join(skillWs, "workspace-secret.txt");
+    await fs.writeFile(workspaceSecret, "TOP SECRET", "utf8");
+    await fs.symlink(skillWs, path.join(opencodeSkillDir, "loop-to-workspace"));
+    await fs.symlink(workspaceSecret, path.join(opencodeSkillDir, "leak-file.txt"));
+
     // 2. Mismatched directory name must be ignored
     const badDir = path.join(skillWs, ".opencode/skills/wrong-dir-name");
     await fs.mkdir(badDir, { recursive: true });
     await fs.writeFile(
       path.join(badDir, "SKILL.md"),
       "---\nname: actual-name\ndescription: Mismatched folder\n---\nBODY\n",
-      "utf8"
+      "utf8",
     );
 
     // 3. Denied skill must be hidden & blocked
@@ -457,10 +723,10 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
     await fs.writeFile(
       path.join(deniedDir, "SKILL.md"),
       "---\nname: blocked-secret\ndescription: Should be denied\n---\nBODY\n",
-      "utf8"
+      "utf8",
     );
 
-    // 4. Malformed skill: hanya boleh memicu warning saat discovery malas (action=list)
+    // 4. Malformed skill: must only emit a warning during lazy discovery (action=list)
     const brokenDir = path.join(skillWs, ".opencode/skills/broken-skill");
     await fs.mkdir(brokenDir, { recursive: true });
     await fs.writeFile(path.join(brokenDir, "SKILL.md"), "MISSING FRONTMATTER\n", "utf8");
@@ -523,16 +789,16 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
       assert.ok(!skillTool.description.includes("actual-name"));
       assert.equal(warnCount, 0, "Session init/tools-list must not scan or parse skill files");
 
-      // Skill baru setelah sesi init harus langsung bisa di-load tanpa restart
+      // A new skill created after session init must be loadable immediately without restart
       const lateDir = path.join(skillWs, ".opencode/skills/late-skill");
       await fs.mkdir(lateDir, { recursive: true });
       await fs.writeFile(
         path.join(lateDir, "SKILL.md"),
         "---\nname: late-skill\ndescription: Added after session init\n---\nLATE BODY\n",
-        "utf8"
+        "utf8",
       );
 
-      // Invoke `skill` tool for `deploy-check` (direct resolve, tanpa scan katalog penuh)
+      // Invoke `skill` tool for `deploy-check` (direct resolve, without a full catalog scan)
       const callSkillRes = await fetch(baseUrl, {
         method: "POST",
         headers: {
@@ -558,6 +824,8 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
       assert.ok(outputText.includes("references/b.md"));
       assert.ok(outputText.includes("scripts/c.sh"));
       assert.ok(!outputText.includes("evil-link.txt"));
+      assert.ok(!outputText.includes("workspace-secret.txt"));
+      assert.ok(!outputText.includes("loop-to-workspace"));
       assert.equal(warnCount, 0, "Loading one skill must not scan unrelated skill directories");
 
       const lateSkillRes = await fetch(baseUrl, {
@@ -579,7 +847,7 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
       assert.ok(lateSkillBody.result.content[0].text.includes("LATE BODY"));
       assert.equal(warnCount, 0);
 
-      // Missing skill tidak boleh memicu scan/pemuatan seluruh katalog
+      // Missing skill must not trigger a full catalog scan/load
       const missingSkillRes = await fetch(baseUrl, {
         method: "POST",
         headers: {
@@ -599,7 +867,7 @@ test("Skills: lazy discovery/load, precedence, <skill_content> XML, file list, s
       assert.ok(missingSkillBody.result.content[0].text.includes('action="list"'));
       assert.equal(warnCount, 0);
 
-      // action=list baru memindai katalog secara malas (dan menemukan late-skill)
+      // action=list lazily scans the catalog (and discovers late-skill)
       const listSkillRes = await fetch(baseUrl, {
         method: "POST",
         headers: {
@@ -660,7 +928,7 @@ test("Skills: compact tools/list description & action=list for large catalogs", 
   const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
   const sessionManager = new SessionManager(
     { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
-    logger
+    logger,
   );
 
   try {
@@ -672,7 +940,7 @@ test("Skills: compact tools/list description & action=list for large catalogs", 
       await fs.writeFile(
         path.join(dir, "SKILL.md"),
         `---\nname: ${name}\ndescription: ${"Long description ".repeat(20).trim()}\n---\nBODY ${name}\n`,
-        "utf8"
+        "utf8",
       );
     }
 
@@ -722,10 +990,13 @@ test("Skills: compact tools/list description & action=list for large catalogs", 
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
       });
       const listText = await listRes.text();
-      assert.ok(listText.length < 20_000, `tools/list response still too large: ${listText.length}`);
-      const listBody = JSON.parse(
-        listText.split("\n").find((l) => l.startsWith("data: "))!.slice(6)
+      assert.ok(
+        listText.length < 20_000,
+        `tools/list response still too large: ${listText.length}`,
       );
+      const dataLine = listText.split("\n").find((l) => l.startsWith("data: "));
+      assert.ok(dataLine);
+      const listBody = JSON.parse(dataLine.slice(6));
       const skillTool = listBody.result.tools.find((t: { name: string }) => t.name === "skill");
       assert.ok(skillTool);
       assert.ok(skillTool.description.length < 500);
@@ -754,5 +1025,189 @@ test("Skills: compact tools/list description & action=list for large catalogs", 
     await bgJobManager.killAll();
     await processRegistry.shutdownAll();
     await fs.rm(skillWs, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("Icons: serverInfo icons use non-local ALLOWED_HOSTS and /assets serves PNGs", async () => {
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(tmpRoot, {
+    allowedHosts: new Set(["127.0.0.1", "localhost:8787", "lcm.kagelogic.com"]),
+  });
+  const pathJail = new PathJail(cfg);
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const initRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "icon-test", version: "1.0.0" },
+        },
+      }),
+    });
+    const initBody = await parseSseOrJson(initRes);
+    assert.ok(
+      typeof initBody.result.instructions === "string" &&
+        initBody.result.instructions.includes("Local coding MCP server"),
+    );
+    assert.deepEqual(initBody.result.serverInfo.icons, [
+      {
+        src: "https://lcm.kagelogic.com/assets/kagelogic_light_logo_fav.png",
+        mimeType: "image/png",
+        sizes: ["48x48"],
+        theme: "light",
+      },
+      {
+        src: "https://lcm.kagelogic.com/assets/kagelogic_dark_logo_fav.png",
+        mimeType: "image/png",
+        sizes: ["48x48"],
+        theme: "dark",
+      },
+    ]);
+
+    const lightRes = await fetch(`${baseUrl}/assets/kagelogic_light_logo_fav.png`);
+    assert.equal(lightRes.status, 200);
+    assert.equal(lightRes.headers.get("content-type"), "image/png");
+    assert.equal(lightRes.headers.get("x-content-type-options"), "nosniff");
+    const lightBytes = Buffer.from(await lightRes.arrayBuffer());
+    const expectedLight = await fs.readFile("src/assets/kagelogic_light_logo_fav.png");
+    assert.deepEqual(lightBytes, expectedLight);
+
+    const darkRes = await fetch(`${baseUrl}/assets/kagelogic_dark_logo_fav.png`);
+    assert.equal(darkRes.status, 200);
+    const darkBytes = Buffer.from(await darkRes.arrayBuffer());
+    const expectedDark = await fs.readFile("src/assets/kagelogic_dark_logo_fav.png");
+    assert.deepEqual(darkBytes, expectedDark);
+
+    const unknownRes = await fetch(`${baseUrl}/assets/unknown.png`);
+    assert.equal(unknownRes.status, 404);
+
+    const postRes = await fetch(`${baseUrl}/assets/kagelogic_light_logo_fav.png`, {
+      method: "POST",
+    });
+    assert.equal(postRes.status, 405);
+    assert.equal(postRes.headers.get("allow"), "GET");
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+  }
+});
+
+test("Search: missing rg returns clear grep error and glob uses native fallback", async () => {
+  const searchWs = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-search-")));
+  await fs.mkdir(path.join(searchWs, "nested"), { recursive: true });
+  await fs.writeFile(path.join(searchWs, "a.ts"), "export const a = 1;\n", "utf8");
+  await fs.writeFile(path.join(searchWs, "nested/b.ts"), "export const b = 2;\n", "utf8");
+  await fs.writeFile(path.join(searchWs, "note.txt"), "plain text\n", "utf8");
+
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(searchWs, {
+    rgBinary: "definitely-missing-rg-binary",
+    allowedHosts: new Set(["127.0.0.1"]),
+  });
+  const pathJail = new PathJail(cfg);
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    const initRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "search-fallback-test", version: "1.0.0" },
+        },
+      }),
+    });
+    const sessionId = initRes.headers.get("mcp-session-id");
+    assert.ok(sessionId);
+    await parseSseOrJson(initRes);
+
+    const hdr = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "mcp-session-id": sessionId,
+    };
+
+    const grepRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "grep_search", arguments: { pattern: "export" } },
+      }),
+    });
+    const grepBody = await parseSseOrJson(grepRes);
+    assert.equal(grepBody.result.isError, true);
+    assert.ok(grepBody.result.content[0].text.includes("was not found"));
+
+    const globRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: hdr,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "glob_files",
+          arguments: { pattern: "**/*.ts", max_results: 1 },
+        },
+      }),
+    });
+    const globBody = await parseSseOrJson(globRes);
+    assert.ok(!globBody.result.isError);
+    const globLines = globBody.result.content[0].text.trim().split("\n");
+    assert.equal(globLines.length, 1);
+    assert.ok(globLines[0].endsWith(".ts"));
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+    await fs.rm(searchWs, { recursive: true, force: true }).catch(() => undefined);
   }
 });

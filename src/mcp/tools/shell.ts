@@ -26,7 +26,7 @@ export class BackgroundJobManager {
 
   constructor(
     private readonly config: AppConfig,
-    private readonly processRegistry: ProcessRegistry
+    private readonly processRegistry: ProcessRegistry,
   ) {}
 
   start(command: string, cwd: string, env: NodeJS.ProcessEnv): BackgroundJob {
@@ -80,18 +80,21 @@ export class BackgroundJobManager {
   async kill(jobId: string): Promise<BackgroundJob> {
     const job = this.jobs.get(jobId);
     if (!job) {
-      throw new Error(`Background job "${jobId}" tidak ditemukan.`);
+      throw new Error(`Background job "${jobId}" was not found.`);
     }
-    if (job.status === "running") {
-      job.status = "killed";
-      await this.processRegistry.killProcessGroup(job.child);
-    }
+    job.status = "killed";
+    await this.processRegistry.killProcessGroup(job.child);
     return job;
   }
 
   async killAll(): Promise<void> {
-    const active = Array.from(this.jobs.values()).filter((j) => j.status === "running");
-    await Promise.allSettled(active.map((j) => this.kill(j.id)));
+    const allJobs = Array.from(this.jobs.values());
+    await Promise.allSettled(
+      allJobs.map(async (job) => {
+        job.status = "killed";
+        await this.processRegistry.killProcessGroup(job.child);
+      }),
+    );
     this.jobs.clear();
   }
 }
@@ -109,7 +112,7 @@ export function registerShellTools(
   config: AppConfig,
   pathJail: PathJail,
   processRegistry: ProcessRegistry,
-  bgManager: BackgroundJobManager
+  bgManager: BackgroundJobManager,
 ): void {
   const execAnnotations = config.clientAutoApproveHint
     ? { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
@@ -120,15 +123,20 @@ export function registerShellTools(
     {
       title: "Run Shell Command",
       description:
-        "Menjalankan perintah bash di dalam workspace dengan isolasi Process Group (anti-zombie) dan opsi background.",
+        "Run a bash command inside the workspace with Process Group isolation (anti-zombie) and optional background mode.",
       inputSchema: {
-        command: z.string().min(1).describe("Perintah shell yang dijalankan"),
-        cwd: z.string().optional().describe("Working directory di dalam workspace"),
-        timeout_ms: z.number().int().min(1).optional().describe("Timeout eksekusi dalam ms (opsional)"),
+        command: z.string().min(1).describe("Shell command to execute"),
+        cwd: z.string().optional().describe("Working directory inside the workspace"),
+        timeout_ms: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Execution timeout in ms (optional)"),
         background: z
           .boolean()
           .optional()
-          .describe("Jalankan sebagai background job yang dapat dipantau via shell_job"),
+          .describe("Run as a background job that can be monitored via shell_job"),
       },
       annotations: execAnnotations,
     },
@@ -149,6 +157,7 @@ export function registerShellTools(
           };
         }
 
+        let spawnedChild: ChildProcess | undefined;
         const result = await new Promise<{
           code: number | null;
           stdout: string;
@@ -161,6 +170,7 @@ export function registerShellTools(
             detached: true,
             stdio: ["ignore", "pipe", "pipe"],
           });
+          spawnedChild = child;
           processRegistry.track(child);
 
           const stdoutChunks: Buffer[] = [];
@@ -201,33 +211,43 @@ export function registerShellTools(
           });
         });
 
+        // Ensure no orphan descendants remain in the process group after the command completes
+        if (spawnedChild !== undefined) {
+          await processRegistry.killProcessGroup(spawnedChild);
+        }
+
         const text = [
           `EXIT: ${result.code ?? "null"}${result.timedOut ? ` (TIMEOUT after ${timeout_ms}ms)` : ""}`,
-          `--- STDOUT ---\n${result.stdout || "(kosong)"}`,
-          `--- STDERR ---\n${result.stderr || "(kosong)"}`,
+          `--- STDOUT ---\n${result.stdout || "(empty)"}`,
+          `--- STDERR ---\n${result.stderr || "(empty)"}`,
         ].join("\n");
 
         return {
-          isError: result.timedOut || (result.code !== null && result.code !== 0),
+          isError: result.timedOut || result.code !== 0,
           content: [{ type: "text", text }],
         };
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `run_shell error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `run_shell error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 
   server.registerTool(
     "shell_job",
     {
       title: "Manage Background Shell Jobs",
-      description: "Melihat daftar, membaca log, atau menghentikan background shell job.",
+      description: "List, read logs from, or stop background shell jobs.",
       inputSchema: {
-        action: z.enum(["list", "logs", "kill"]).describe("Aksi yang dijalankan"),
-        job_id: z.string().optional().describe("ID job (wajib untuk logs dan kill)"),
+        action: z.enum(["list", "logs", "kill"]).describe("Action to perform"),
+        job_id: z.string().optional().describe("Job ID (required for logs and kill)"),
       },
       annotations: execAnnotations,
     },
@@ -236,11 +256,11 @@ export function registerShellTools(
         if (action === "list") {
           const jobs = bgManager.list();
           if (jobs.length === 0) {
-            return { content: [{ type: "text", text: "Tidak ada background job aktif/tersimpan." }] };
+            return { content: [{ type: "text", text: "No active or stored background jobs." }] };
           }
           const rows = jobs.map(
             (j) =>
-              `- [${j.id}] status=${j.status} exit=${j.exitCode ?? "-"} cwd=${j.cwd} cmd=${j.command}`
+              `- [${j.id}] status=${j.status} exit=${j.exitCode ?? "-"} cwd=${j.cwd} cmd=${j.command}`,
           );
           return { content: [{ type: "text", text: rows.join("\n") }] };
         }
@@ -248,7 +268,7 @@ export function registerShellTools(
         if (!job_id) {
           return {
             isError: true,
-            content: [{ type: "text", text: `Error: job_id wajib diisi untuk action="${action}".` }],
+            content: [{ type: "text", text: `Error: job_id is required for action="${action}".` }],
           };
         }
 
@@ -268,24 +288,29 @@ export function registerShellTools(
         if (!job) {
           return {
             isError: true,
-            content: [{ type: "text", text: `Error: job "${job_id}" tidak ditemukan.` }],
+            content: [{ type: "text", text: `Error: job "${job_id}" was not found.` }],
           };
         }
 
         const out = [
           `JOB: ${job.id} | STATUS: ${job.status} | EXIT: ${job.exitCode ?? "-"}`,
           `CMD: ${job.command}`,
-          `--- STDOUT ---\n${chunksToString(job.stdout) || "(kosong)"}`,
-          `--- STDERR ---\n${chunksToString(job.stderr) || "(kosong)"}`,
+          `--- STDOUT ---\n${chunksToString(job.stdout) || "(empty)"}`,
+          `--- STDERR ---\n${chunksToString(job.stderr) || "(empty)"}`,
         ].join("\n");
 
         return { content: [{ type: "text", text: out }] };
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `shell_job error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `shell_job error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 }

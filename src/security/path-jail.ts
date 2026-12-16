@@ -9,14 +9,18 @@ export class PathJailError extends Error {
   }
 }
 
+export interface PathJailOptions {
+  readonly extraRoots?: readonly string[];
+}
+
 export class PathJail {
   private readonly roots: readonly string[];
   private readonly defaultRoot: string;
   private readonly blockedSegments: ReadonlySet<string>;
 
-  constructor(config: AppConfig) {
+  constructor(config: AppConfig, options: PathJailOptions = {}) {
     const combinedRoots = Array.from(
-      new Set([...config.workspaceRoots, ...(config.skillGlobalDirs ?? [])])
+      new Set([...config.workspaceRoots, ...(options.extraRoots ?? [])]),
     );
     this.roots = combinedRoots;
     this.defaultRoot = config.defaultWorkspaceRoot;
@@ -32,21 +36,21 @@ export class PathJail {
   }
 
   /**
-   * Memvalidasi path terhadap canonical workspace root dan mencegah:
+   * Validates a path against canonical workspace roots and prevents:
    * - Path traversal (../)
    * - NUL byte injection
-   * - Symlink escape (termasuk dangling symlink)
-   * - Akses ke segmen direktori/file terlarang
+   * - Symlink escape (including dangling symlinks)
+   * - Access to blocked directory/file segments
    */
   async resolveSafePath(inputPath: string, baseDir?: string): Promise<string> {
     if (!inputPath || inputPath.includes("\0")) {
-      throw new PathJailError("Path tidak valid atau mengandung NUL byte");
+      throw new PathJailError("Path is invalid or contains a NUL byte");
     }
 
     const anchor = baseDir ? await this.resolveSafePath(baseDir) : this.defaultRoot;
     const candidate = path.resolve(anchor, inputPath);
 
-    // Cari ancestor terdalam yang benar-benar ada di disk; tolak dangling symlink.
+    // Find the deepest ancestor that exists on disk; reject dangling symlinks.
     let probe = candidate;
     const missingTail: string[] = [];
 
@@ -54,18 +58,16 @@ export class PathJail {
       try {
         const st = await fs.lstat(probe);
         if (st.isSymbolicLink()) {
-          // Pastikan symlink bukan dangling dan targetnya berada di dalam root
+          // Ensure the symlink is not dangling and its target stays inside the roots.
           try {
             await fs.realpath(probe);
           } catch {
-            throw new PathJailError(`Dangling symlink ditolak: ${inputPath}`);
+            throw new PathJailError(`Dangling symlink rejected: ${inputPath}`);
           }
         }
         const realBase = await fs.realpath(probe);
         const canonical =
-          missingTail.length > 0
-            ? path.join(realBase, ...missingTail.reverse())
-            : realBase;
+          missingTail.length > 0 ? path.join(realBase, ...missingTail.reverse()) : realBase;
 
         this.assertWithinRoots(canonical, inputPath);
         this.assertNoBlockedSegments(canonical);
@@ -75,12 +77,12 @@ export class PathJail {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== "ENOENT") {
           throw new PathJailError(
-            `Gagal memvalidasi path "${inputPath}": ${err instanceof Error ? err.message : String(err)}`
+            `Failed to validate path "${inputPath}": ${err instanceof Error ? err.message : String(err)}`,
           );
         }
         const parent = path.dirname(probe);
         if (parent === probe) {
-          throw new PathJailError(`Path di luar workspace: ${inputPath}`);
+          throw new PathJailError(`Path is outside the workspace: ${inputPath}`);
         }
         missingTail.push(path.basename(probe));
         probe = parent;
@@ -90,10 +92,10 @@ export class PathJail {
 
   private assertWithinRoots(canonicalPath: string, rawInput: string): void {
     const allowed = this.roots.some(
-      (root) => canonicalPath === root || canonicalPath.startsWith(root + path.sep)
+      (root) => canonicalPath === root || canonicalPath.startsWith(root + path.sep),
     );
     if (!allowed) {
-      throw new PathJailError(`Akses path di luar WORKSPACE_ROOTS ditolak: ${rawInput}`);
+      throw new PathJailError(`Path access outside WORKSPACE_ROOTS denied: ${rawInput}`);
     }
   }
 
@@ -102,7 +104,7 @@ export class PathJail {
     const segments = canonicalPath.split(path.sep);
     for (const seg of segments) {
       if (seg && this.blockedSegments.has(seg.toLowerCase())) {
-        throw new PathJailError(`Akses ke segmen path terlarang ditolak: ${seg}`);
+        throw new PathJailError(`Access to blocked path segment denied: ${seg}`);
       }
     }
   }

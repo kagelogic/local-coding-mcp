@@ -8,11 +8,14 @@ import type { SessionReadTracker } from "./fs-read.js";
 import { atomicWriteFile, sha256Hex } from "./fs-write.js";
 
 const editOpSchema = z.object({
-  path: z.string().min(1).describe("Path file target"),
-  old_text: z.string().min(1).describe("Teks persis yang akan diganti"),
-  new_text: z.string().describe("Teks pengganti"),
-  expected_sha256: z.string().optional().describe("Hash SHA256 file sebelum patch (opsional)"),
-  replace_all: z.boolean().optional().describe("Ganti semua kemunculan jika true (default false)"),
+  path: z.string().min(1).describe("Target file path"),
+  old_text: z.string().min(1).describe("Exact text to replace"),
+  new_text: z.string().describe("Replacement text"),
+  expected_sha256: z
+    .string()
+    .optional()
+    .describe("SHA256 hash of the file before patching (optional)"),
+  replace_all: z.boolean().optional().describe("Replace all occurrences when true (default false)"),
 });
 
 export function registerPatchTool(
@@ -20,7 +23,7 @@ export function registerPatchTool(
   config: AppConfig,
   pathJail: PathJail,
   fileLock: KeyedLock,
-  readTracker: SessionReadTracker
+  readTracker: SessionReadTracker,
 ): void {
   const patchAnnotations = config.clientAutoApproveHint
     ? { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
@@ -29,11 +32,11 @@ export function registerPatchTool(
   server.registerTool(
     "apply_patch",
     {
-      title: "Apply Patch (Multi-File Atomic)",
+      title: "Apply Patch (Multi-File)",
       description:
-        "Menerapkan satu atau beberapa penggantian teks (old_text -> new_text) secara deadlock-free dengan KeyedLock terurut dan penulisan atomik.",
+        "Apply one or more text replacements (old_text -> new_text) deadlock-free with ordered KeyedLock, atomic per-file writes, and rollback when a later write fails.",
       inputSchema: {
-        edits: z.array(editOpSchema).min(1).describe("Daftar operasi patch"),
+        edits: z.array(editOpSchema).min(1).describe("List of patch operations"),
       },
       annotations: patchAnnotations,
     },
@@ -43,15 +46,18 @@ export function registerPatchTool(
           edits.map(async (e) => ({
             ...e,
             canonical: await pathJail.resolveSafePath(e.path),
-          }))
+          })),
         );
 
         const uniquePaths = Array.from(new Set(resolvedEdits.map((e) => e.canonical)));
 
         return await fileLock.runExclusive(uniquePaths, async () => {
-          const fileStates = new Map<string, { content: string; initialSha: string }>();
+          const fileStates = new Map<
+            string,
+            { content: string; originalContent: Buffer; initialSha: string }
+          >();
 
-          // Fase 1: Validasi seluruh file & terapkan patch di memori sebelum menulis ke disk
+          // Phase 1: Validate all files and apply patches in memory before writing to disk
           for (const edit of resolvedEdits) {
             let state = fileStates.get(edit.canonical);
             if (!state) {
@@ -59,7 +65,9 @@ export function registerPatchTool(
               if (!st.isFile()) {
                 return {
                   isError: true,
-                  content: [{ type: "text", text: `Error: "${edit.canonical}" bukan file reguler.` }],
+                  content: [
+                    { type: "text", text: `Error: "${edit.canonical}" is not a regular file.` },
+                  ],
                 };
               }
               if (config.requireReadBeforeEdit && !readTracker.hasRead(edit.canonical)) {
@@ -68,13 +76,17 @@ export function registerPatchTool(
                   content: [
                     {
                       type: "text",
-                      text: `Error: REQUIRE_READ_BEFORE_EDIT aktif; baca "${edit.canonical}" terlebih dahulu.`,
+                      text: `Error: REQUIRE_READ_BEFORE_EDIT is enabled; read "${edit.canonical}" first.`,
                     },
                   ],
                 };
               }
-              const raw = await fs.readFile(edit.canonical, "utf8");
-              state = { content: raw, initialSha: sha256Hex(raw) };
+              const rawBuffer = await fs.readFile(edit.canonical);
+              state = {
+                content: rawBuffer.toString("utf8"),
+                originalContent: rawBuffer,
+                initialSha: sha256Hex(rawBuffer),
+              };
               fileStates.set(edit.canonical, state);
             }
 
@@ -84,7 +96,7 @@ export function registerPatchTool(
                 content: [
                   {
                     type: "text",
-                    text: `Error: expected_sha256 mismatch pada "${edit.canonical}". Expected ${edit.expected_sha256}, actual ${state.initialSha}.`,
+                    text: `Error: expected_sha256 mismatch on "${edit.canonical}". Expected ${edit.expected_sha256}, actual ${state.initialSha}.`,
                   },
                 ],
               };
@@ -97,21 +109,24 @@ export function registerPatchTool(
                 content: [
                   {
                     type: "text",
-                    text: `Error: old_text tidak ditemukan pada "${edit.canonical}".`,
+                    text: `Error: old_text was not found in "${edit.canonical}".`,
                   },
                 ],
               };
             }
 
             if (!edit.replace_all) {
-              const secondIdx = state.content.indexOf(edit.old_text, firstIdx + edit.old_text.length);
+              const secondIdx = state.content.indexOf(
+                edit.old_text,
+                firstIdx + edit.old_text.length,
+              );
               if (secondIdx !== -1) {
                 return {
                   isError: true,
                   content: [
                     {
                       type: "text",
-                      text: `Error: old_text cocok lebih dari 1 kali pada "${edit.canonical}"; berikan konteks lebih spesifik atau set replace_all=true.`,
+                      text: `Error: old_text matched more than once in "${edit.canonical}"; provide more context or set replace_all=true.`,
                     },
                   ],
                 };
@@ -125,12 +140,40 @@ export function registerPatchTool(
             }
           }
 
-          // Fase 2: Tulis semua file secara atomik
+          // Phase 2: Write all files atomically per file; roll back written files on failure
           const summaries: string[] = [];
-          for (const [canonical, state] of fileStates.entries()) {
-            const newSha = await atomicWriteFile(canonical, state.content);
-            readTracker.recordRead(canonical, newSha);
-            summaries.push(`${canonical} (SHA256: ${newSha})`);
+          const written: Array<{ canonical: string; originalContent: Buffer }> = [];
+          try {
+            for (const [canonical, state] of fileStates.entries()) {
+              const newSha = await atomicWriteFile(canonical, state.content);
+              written.push({ canonical, originalContent: state.originalContent });
+              readTracker.recordRead(canonical, newSha);
+              summaries.push(`${canonical} (SHA256: ${newSha})`);
+            }
+          } catch (writeErr) {
+            const rollbackFailures: string[] = [];
+            for (let i = written.length - 1; i >= 0; i--) {
+              const item = written[i];
+              if (!item) continue;
+              try {
+                const restoredSha = await atomicWriteFile(item.canonical, item.originalContent);
+                readTracker.recordRead(item.canonical, restoredSha);
+              } catch (rollbackErr) {
+                rollbackFailures.push(
+                  `${item.canonical}: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+                );
+              }
+            }
+
+            const writeMessage = writeErr instanceof Error ? writeErr.message : String(writeErr);
+            if (rollbackFailures.length > 0) {
+              throw new Error(
+                `write failed (${writeMessage}); rollback failed for: ${rollbackFailures.join("; ")}`,
+              );
+            }
+            throw new Error(
+              `write failed (${writeMessage}); rolled back ${written.length} file(s)`,
+            );
           }
 
           return {
@@ -145,9 +188,14 @@ export function registerPatchTool(
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `apply_patch error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `apply_patch error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 }

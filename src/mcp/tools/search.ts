@@ -25,7 +25,7 @@ async function runSearchProcess(
   binary: string,
   args: string[],
   cwd: string,
-  processRegistry: ProcessRegistry
+  processRegistry: ProcessRegistry,
 ): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
@@ -70,7 +70,7 @@ async function fallbackGlobWalk(
   pattern: string,
   maxResults: number | undefined,
   blockedSegments: ReadonlySet<string>,
-  pathJail: PathJail
+  pathJail: PathJail,
 ): Promise<string[]> {
   const results: string[] = [];
 
@@ -107,19 +107,19 @@ export function registerSearchTools(
   server: McpServer,
   config: AppConfig,
   pathJail: PathJail,
-  processRegistry: ProcessRegistry
+  processRegistry: ProcessRegistry,
 ): void {
   server.registerTool(
     "grep_search",
     {
       title: "Grep Search (ripgrep)",
-      description: "Mencari teks atau regex di dalam workspace menggunakan ripgrep.",
+      description: "Search text or regular expressions inside the workspace using ripgrep.",
       inputSchema: {
-        pattern: z.string().min(1).describe("Pola regex atau literal yang dicari"),
-        path: z.string().optional().describe("Direktori atau file target (default: workspace root)"),
-        glob: z.string().optional().describe("Filter glob file opsional (mis. *.ts)"),
+        pattern: z.string().min(1).describe("Regex or literal pattern to search for"),
+        path: z.string().optional().describe("Target directory or file (default: workspace root)"),
+        glob: z.string().optional().describe("Optional glob file filter (e.g. *.ts)"),
         case_sensitive: z.boolean().optional().describe("Case-sensitive (default true)"),
-        max_results: z.number().int().min(1).optional().describe("Batas jumlah hasil"),
+        max_results: z.number().int().min(1).optional().describe("Maximum number of results"),
       },
       annotations: SEARCH_ANNOTATIONS,
     },
@@ -142,7 +142,7 @@ export function registerSearchTools(
           config.rgBinary,
           args,
           pathJail.getDefaultRoot(),
-          processRegistry
+          processRegistry,
         );
 
         if (res.enoent) {
@@ -151,33 +151,40 @@ export function registerSearchTools(
             content: [
               {
                 type: "text",
-                text: `Error: binary "${config.rgBinary}" tidak ditemukan di sistem.`,
+                text: `Error: binary "${config.rgBinary}" was not found on the system.`,
               },
             ],
           };
         }
         if (res.code === 1) {
-          return { content: [{ type: "text", text: "(tidak ada kecocokan ditemukan)" }] };
+          return { content: [{ type: "text", text: "(no matches found)" }] };
         }
         if (res.code !== 0) {
           return {
             isError: true,
-            content: [{ type: "text", text: `grep_search error (exit ${res.code}): ${res.stderr}` }],
+            content: [
+              { type: "text", text: `grep_search error (exit ${res.code}): ${res.stderr}` },
+            ],
           };
         }
 
         const allLines = res.stdout.trimEnd().split("\n");
         const lines = max_results === undefined ? allLines : allLines.slice(0, max_results);
         return {
-          content: [{ type: "text", text: lines.join("\n") || "(tidak ada kecocokan ditemukan)" }],
+          content: [{ type: "text", text: lines.join("\n") || "(no matches found)" }],
         };
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `grep_search error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `grep_search error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 
   server.registerTool(
@@ -185,11 +192,11 @@ export function registerSearchTools(
     {
       title: "Glob Files",
       description:
-        "Mencari daftar file berdasarkan pola glob (ripgrep --files, dengan fallback native Node.js).",
+        "List files matching a glob pattern (ripgrep --files, with native Node.js fallback).",
       inputSchema: {
-        pattern: z.string().min(1).describe("Pola glob (mis. **/*.ts)"),
-        path: z.string().optional().describe("Direktori root pencarian (default: workspace root)"),
-        max_results: z.number().int().min(1).optional().describe("Batas jumlah file"),
+        pattern: z.string().min(1).describe("Glob pattern (e.g. **/*.ts)"),
+        path: z.string().optional().describe("Search root directory (default: workspace root)"),
+        max_results: z.number().int().min(1).optional().describe("Maximum number of files"),
       },
       annotations: SEARCH_ANNOTATIONS,
     },
@@ -202,12 +209,7 @@ export function registerSearchTools(
           args.push("--glob", `!**/${seg}/**`, "--glob", `!**/${seg}`);
         }
 
-        const res = await runSearchProcess(
-          config.rgBinary,
-          args,
-          target,
-          processRegistry
-        );
+        const res = await runSearchProcess(config.rgBinary, args, target, processRegistry);
 
         let files: string[];
         if (res.enoent) {
@@ -216,7 +218,7 @@ export function registerSearchTools(
             pattern,
             max_results,
             config.blockedPathSegments,
-            pathJail
+            pathJail,
           );
         } else if (res.code !== 0 && res.code !== 1) {
           return {
@@ -234,14 +236,19 @@ export function registerSearchTools(
         }
 
         return {
-          content: [{ type: "text", text: files.join("\n") || "(tidak ada file yang cocok)" }],
+          content: [{ type: "text", text: files.join("\n") || "(no matching files)" }],
         };
       } catch (err) {
         return {
           isError: true,
-          content: [{ type: "text", text: `glob_files error: ${err instanceof Error ? err.message : String(err)}` }],
+          content: [
+            {
+              type: "text",
+              text: `glob_files error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
         };
       }
-    }
+    },
   );
 }

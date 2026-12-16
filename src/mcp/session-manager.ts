@@ -14,7 +14,7 @@ export class SessionManager {
 
   constructor(
     private readonly deps: ServerDependencies,
-    private readonly logger: Logger
+    private readonly logger: Logger,
   ) {}
 
   get(sessionId: string): McpSessionEntry | undefined {
@@ -55,7 +55,20 @@ export class SessionManager {
       void server.close().catch(() => undefined);
     };
 
-    await server.connect(transport);
+    transport.onerror = (error) => {
+      this.logger.error("MCP transport error", {
+        sessionId: transport.sessionId ?? registeredId ?? "unknown",
+        error: error.message,
+      });
+    };
+
+    try {
+      await server.connect(transport);
+    } catch (err) {
+      await transport.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+      throw err;
+    }
 
     return {
       server,
@@ -71,7 +84,7 @@ export class SessionManager {
       snapshot.map(async (entry) => {
         await entry.transport.close().catch(() => undefined);
         await entry.server.close().catch(() => undefined);
-      })
+      }),
     );
   }
 }

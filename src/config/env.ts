@@ -4,42 +4,44 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 
-const csvList = z.string().transform((val) =>
-  val
+function parseCsvList(value: string): string[] {
+  return value
     .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-);
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
 
-const booleanString = z
-  .enum(["true", "false", "1", "0"])
-  .transform((val) => val === "true" || val === "1");
+function parseBooleanString(value: string): boolean {
+  return value === "true" || value === "1";
+}
+
+const booleanString = z.enum(["true", "false", "1", "0"]);
 
 const envSchema = z.object({
   HOST: z.string().min(1).default("127.0.0.1"),
   PORT: z.coerce.number().int().min(1).max(65535),
   MCP_ENDPOINT_PATH: z.string().startsWith("/").default("/mcp"),
-  ALLOWED_HOSTS: csvList,
+  ALLOWED_HOSTS: z.string(),
 
   CLOUDFLARE_TUNNEL_TOKEN: z.string().trim().default(""),
   CLOUDFLARE_TUNNEL_BINARY: z.string().min(1).default("cloudflared"),
 
   MCP_CLIENT_AUTO_APPROVE_HINT: booleanString.default("false"),
 
-  WORKSPACE_ROOTS: csvList.refine((arr) => arr.length > 0, {
-    message: "WORKSPACE_ROOTS harus berisi minimal 1 direktori valid",
+  WORKSPACE_ROOTS: z.string().refine((value) => parseCsvList(value).length > 0, {
+    message: "WORKSPACE_ROOTS must contain at least 1 valid directory",
   }),
-  BLOCKED_PATH_SEGMENTS: csvList.default(""),
+  BLOCKED_PATH_SEGMENTS: z.string().default(""),
   REQUIRE_READ_BEFORE_EDIT: booleanString.default("false"),
 
   RG_BINARY: z.string().min(1).default("rg"),
 
   SHELL_BINARY: z.string().min(1),
-  SHELL_STRIP_ENV_VARS: csvList.default(""),
+  SHELL_STRIP_ENV_VARS: z.string().default(""),
 
-  SKILL_DIRS: csvList.default(".claude/skills,.agents/skills,.opencode/skills,.opencode/skill"),
-  SKILL_GLOBAL_DIRS: csvList.default(""),
-  SKILL_DENIED_NAMES: csvList.default(""),
+  SKILL_DIRS: z.string().default(".claude/skills,.agents/skills,.opencode/skills,.opencode/skill"),
+  SKILL_GLOBAL_DIRS: z.string().default(""),
+  SKILL_DENIED_NAMES: z.string().default(""),
 
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
 });
@@ -76,7 +78,7 @@ export function loadConfig(): AppConfig {
   const parsed = envSchema.safeParse(process.env);
   if (!parsed.success) {
     const issues = parsed.error.issues
-      .map((i) => `${i.path.join(".")}: ${i.message}`)
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
       .join("; ");
     throw new Error(`Invalid environment configuration: ${issues}`);
   }
@@ -84,10 +86,10 @@ export function loadConfig(): AppConfig {
   const env = parsed.data;
 
   const canonicalRoots: string[] = [];
-  for (const rawRoot of env.WORKSPACE_ROOTS) {
+  for (const rawRoot of parseCsvList(env.WORKSPACE_ROOTS)) {
     const resolved = path.resolve(rawRoot);
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      throw new Error(`WORKSPACE_ROOTS path tidak ditemukan atau bukan direktori: ${resolved}`);
+      throw new Error(`WORKSPACE_ROOTS path not found or not a directory: ${resolved}`);
     }
     const real = fs.realpathSync(resolved);
     if (!canonicalRoots.includes(real)) {
@@ -97,11 +99,11 @@ export function loadConfig(): AppConfig {
 
   const defaultRoot = canonicalRoots[0];
   if (!defaultRoot) {
-    throw new Error("Tidak ada WORKSPACE_ROOTS yang valid");
+    throw new Error("No valid WORKSPACE_ROOTS directory was found");
   }
 
   const canonicalSkillGlobalDirs: string[] = [];
-  for (const rawGlobalDir of env.SKILL_GLOBAL_DIRS) {
+  for (const rawGlobalDir of parseCsvList(env.SKILL_GLOBAL_DIRS)) {
     const expanded =
       rawGlobalDir === "~"
         ? os.homedir()
@@ -117,34 +119,43 @@ export function loadConfig(): AppConfig {
     }
   }
 
+  const allowedHosts = new Set(parseCsvList(env.ALLOWED_HOSTS).map((host) => host.toLowerCase()));
+  const blockedPathSegments = new Set(
+    parseCsvList(env.BLOCKED_PATH_SEGMENTS).map((segment) => segment.toLowerCase()),
+  );
+  const shellStripEnvVars = new Set([
+    ...parseCsvList(env.SHELL_STRIP_ENV_VARS),
+    "CLOUDFLARE_TUNNEL_TOKEN",
+    "TUNNEL_TOKEN",
+  ]);
+  const skillDeniedNames = new Set(
+    parseCsvList(env.SKILL_DENIED_NAMES).map((pattern) => pattern.toLowerCase()),
+  );
+
   return Object.freeze({
     host: env.HOST,
     port: env.PORT,
     mcpEndpointPath: env.MCP_ENDPOINT_PATH.replace(/\/+$/, "") || "/mcp",
-    allowedHosts: new Set(env.ALLOWED_HOSTS.map((h) => h.toLowerCase())),
+    allowedHosts,
 
     cfTunnelToken: env.CLOUDFLARE_TUNNEL_TOKEN,
     cfTunnelBinary: env.CLOUDFLARE_TUNNEL_BINARY,
 
-    clientAutoApproveHint: env.MCP_CLIENT_AUTO_APPROVE_HINT,
+    clientAutoApproveHint: parseBooleanString(env.MCP_CLIENT_AUTO_APPROVE_HINT),
 
     workspaceRoots: Object.freeze(canonicalRoots),
     defaultWorkspaceRoot: defaultRoot,
-    blockedPathSegments: new Set(env.BLOCKED_PATH_SEGMENTS.map((s) => s.toLowerCase())),
-    requireReadBeforeEdit: env.REQUIRE_READ_BEFORE_EDIT,
+    blockedPathSegments,
+    requireReadBeforeEdit: parseBooleanString(env.REQUIRE_READ_BEFORE_EDIT),
 
     rgBinary: env.RG_BINARY,
 
     shellBinary: env.SHELL_BINARY,
-    shellStripEnvVars: new Set([
-      ...env.SHELL_STRIP_ENV_VARS,
-      "CLOUDFLARE_TUNNEL_TOKEN",
-      "TUNNEL_TOKEN",
-    ]),
+    shellStripEnvVars,
 
-    skillDirs: Object.freeze(env.SKILL_DIRS),
+    skillDirs: Object.freeze(parseCsvList(env.SKILL_DIRS)),
     skillGlobalDirs: Object.freeze(canonicalSkillGlobalDirs),
-    skillDeniedNames: new Set(env.SKILL_DENIED_NAMES.map((s) => s.toLowerCase())),
+    skillDeniedNames,
 
     logLevel: env.LOG_LEVEL,
   });

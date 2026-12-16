@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AppConfig } from "../config/env.js";
 import type { PathJail } from "../security/path-jail.js";
+import { buildServerIcons } from "../server/icons.js";
 import type { KeyedLock } from "../utils/keyed-lock.js";
 import type { Logger } from "../utils/logger.js";
 import type { ProcessRegistry } from "../utils/process-registry.js";
@@ -33,11 +34,22 @@ class InMemoryReadTracker implements SessionReadTracker {
   }
 }
 
+const SERVER_INSTRUCTIONS = [
+  "Local coding MCP server for workspace file reading, writing, patching, search, shell execution, session todo tracking, and on-demand skill loading.",
+  "Keep all filesystem and shell paths inside the configured workspace roots; read files before editing when required, use apply_patch for targeted replacements, and use background shell jobs for long-running commands.",
+  'Use the skill tool with action="list" to browse available skills and action="load" with name to load one skill on demand.',
+].join(" ");
+
 export async function createMcpServerInstance(deps: ServerDependencies): Promise<McpServer> {
-  const server = new McpServer({
-    name: "local-coding-mcp",
-    version: "1.0.0",
-  });
+  const icons = buildServerIcons(deps.config);
+  const server = new McpServer(
+    {
+      name: "local-coding-mcp",
+      version: "1.0.0",
+      ...(icons !== undefined ? { icons } : {}),
+    },
+    { instructions: SERVER_INSTRUCTIONS },
+  );
 
   const readTracker = new InMemoryReadTracker();
 
@@ -45,15 +57,9 @@ export async function createMcpServerInstance(deps: ServerDependencies): Promise
   registerWriteTools(server, deps.config, deps.pathJail, deps.fileLock, readTracker);
   registerPatchTool(server, deps.config, deps.pathJail, deps.fileLock, readTracker);
   registerSearchTools(server, deps.config, deps.pathJail, deps.processRegistry);
-  registerShellTools(
-    server,
-    deps.config,
-    deps.pathJail,
-    deps.processRegistry,
-    deps.bgJobManager
-  );
+  registerShellTools(server, deps.config, deps.pathJail, deps.processRegistry, deps.bgJobManager);
   registerTodoTool(server);
-  registerSkillTool(server, deps.config, deps.pathJail, deps.logger);
+  registerSkillTool(server, deps.config, deps.logger);
 
   return server;
 }

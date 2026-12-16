@@ -5,8 +5,8 @@ import type { Logger } from "./logger.js";
 import type { ProcessRegistry } from "./process-registry.js";
 
 /**
- * Mengelola lifecycle proses `cloudflared` terintegrasi menggunakan `TUNNEL_TOKEN`
- * env var (tanpa mengekspos token di argv/`ps`) serta isolasi Process Group.
+ * Manages the integrated `cloudflared` process lifecycle using the `TUNNEL_TOKEN`
+ * env var (without exposing the token in argv/`ps`) and Process Group isolation.
  */
 export class TunnelManager {
   private child: ChildProcess | null = null;
@@ -15,7 +15,7 @@ export class TunnelManager {
   constructor(
     private readonly config: AppConfig,
     private readonly processRegistry: ProcessRegistry,
-    private readonly logger: Logger
+    private readonly logger: Logger,
   ) {}
 
   start(): void {
@@ -41,11 +41,16 @@ export class TunnelManager {
     const rlOut = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     const rlErr = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
 
+    const redactToken = (line: string): string => {
+      const token = this.config.cfTunnelToken;
+      return token.length > 0 ? line.split(token).join("[REDACTED]") : line;
+    };
+
     rlOut.on("line", (line) => {
-      if (line.trim()) this.logger.info("cloudflared", { line });
+      if (line.trim()) this.logger.info("cloudflared", { line: redactToken(line) });
     });
     rlErr.on("line", (line) => {
-      if (line.trim()) this.logger.info("cloudflared", { line });
+      if (line.trim()) this.logger.info("cloudflared", { line: redactToken(line) });
     });
 
     const cleanupStreams = () => {

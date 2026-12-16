@@ -1,7 +1,7 @@
 /**
  * Deadlock-free per-key async mutex.
- * - Multi-key locks selalu diambil dalam urutan leksikografis agar bebas deadlock.
- * - Entry map otomatis dihapus begitu antrean selesai agar 0 memory leak.
+ * - Multi-key locks are always acquired in lexicographic order to avoid deadlocks.
+ * - Entry map entries are deleted automatically once the queue drains to avoid memory leaks.
  */
 export class KeyedLock {
   private readonly tails = new Map<string, Promise<void>>();
