@@ -145,6 +145,17 @@ npm run build          # Compile to dist/ and copy PNG assets
 
 Coverage output is written to `coverage/` (ignored by git). `prepublishOnly` runs lint, typecheck, build, and tests before npm publish.
 
+## Release & CD
+
+```bash
+npm run release -- --dry-run    # preview next version and changelog from Conventional Commits
+npm run release -- patch        # or minor / major / auto (default)
+```
+
+`npm run release` bumps `package.json` and `package-lock.json`, updates `CHANGELOG.md`, commits `chore(release): vX.Y.Z`, and creates the annotated tag. The MCP `serverInfo.version` is read from `package.json` at runtime (`src/version.ts`), so no source literal needs a separate bump.
+
+`.github/workflows/cd.yml` runs on pushes to `main` (and manual `workflow_dispatch` with an optional bump choice): it verifies lint/typecheck/tests/coverage/build, runs the release script, pushes the release commit and tag with `GITHUB_TOKEN`, and creates a GitHub Release. With `auto`, Conventional Commits decide the bump (`feat` -> minor, `fix`/`perf`/`refactor`/`revert` -> patch, breaking changes -> major; docs/chore/test/ci-only pushes skip release). Manual dispatches can force `patch`, `minor`, or `major`.
+
 ## Project Structure
 
 ```text
@@ -155,8 +166,12 @@ src/
   security/         canonical workspace PathJail
   server/           HTTP server and icon asset helpers
   utils/            KeyedLock, ProcessRegistry, Logger, TunnelManager
+  version.ts        package.json-backed MCP server version
+scripts/
+  release.mjs       semver/changelog bump + release commit/tag automation
 tests/              Vitest integration and regression tests
 systemd/            example systemd user service
+.github/workflows/  CI and CD workflows
 biome.json          Biome formatter/linter configuration
 vitest.config.ts    Vitest + V8 coverage configuration
 ```
@@ -169,7 +184,7 @@ npm pack --dry-run
 npm publish
 ```
 
-The package publishes compiled `dist/`, README, LICENSE, `.env.example`, and systemd unit; source and tests remain in the repository.
+The package publishes compiled `dist/`, CHANGELOG, README, LICENSE, `.env.example`, and systemd unit; source and tests remain in the repository.
 
 ## License
 

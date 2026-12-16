@@ -1351,6 +1351,12 @@ test("Streamable HTTP: Gemini JSON handshake and Accept normalization", async ()
     const initBody = JSON.parse(await initRes.text());
     assert.equal(initBody.result.protocolVersion, "2025-11-25");
     assert.equal(initBody.result.serverInfo.name, "local-coding-mcp");
+    const packageVersion = (
+      JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8")) as {
+        version: string;
+      }
+    ).version;
+    assert.equal(initBody.result.serverInfo.version, packageVersion);
 
     const headers = {
       "Content-Type": "application/json",

@@ -5,6 +5,7 @@ import { buildServerIcons } from "../server/icons.js";
 import type { KeyedLock } from "../utils/keyed-lock.js";
 import type { Logger } from "../utils/logger.js";
 import type { ProcessRegistry } from "../utils/process-registry.js";
+import { SERVER_VERSION } from "../version.js";
 import { registerPatchTool } from "./tools/fs-patch.js";
 import { registerReadTools, type SessionReadTracker } from "./tools/fs-read.js";
 import { registerWriteTools } from "./tools/fs-write.js";
@@ -45,7 +46,7 @@ export async function createMcpServerInstance(deps: ServerDependencies): Promise
   const server = new McpServer(
     {
       name: "local-coding-mcp",
-      version: "1.0.0",
+      version: SERVER_VERSION,
       ...(icons !== undefined ? { icons } : {}),
     },
     { instructions: SERVER_INSTRUCTIONS },

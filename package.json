@@ -18,7 +18,15 @@
     "typescript"
   ],
   "license": "MIT",
-  "author": "shukoilab",
+  "author": "kagelogic",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kagelogic/local-coding-mcp.git"
+  },
+  "homepage": "https://github.com/kagelogic/local-coding-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/kagelogic/local-coding-mcp/issues"
+  },
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -26,6 +34,7 @@
   },
   "files": [
     "dist",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE",
     ".env.example",
@@ -45,6 +54,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "release": "node scripts/release.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm run lint && npm run typecheck && npm run build && npm test"
   },
