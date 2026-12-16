@@ -4,12 +4,12 @@ A local coding MCP server that exposes workspace file tools, ripgrep search, iso
 
 ## Features
 
-- Streamable HTTP MCP transport with stateful sessions and Host header validation.
+- Streamable HTTP MCP transport with stateful sessions, Host header validation, and an explicit 15-second SSE comment heartbeat (`keepAliveMs`) so long tool executions survive proxy/tunnel connections. No pure SSE-only transport is used.
 - Path-jailed filesystem tools (`read_file`, `list_dir`, `write_file`, `apply_patch`) with atomic per-file writes, optimistic SHA256 locking, and patch rollback on partial write failure.
 - Ripgrep-backed `grep_search` and `glob_files` with native Node.js glob fallback when `rg` is unavailable.
 - Foreground and background shell execution using isolated process groups, per-call `timeout_ms`, env sanitization, and orphan-process cleanup.
 - Lazy `skill` loading compatible with OpenCode-style `SKILL.md` directories: no skill scan at session initialization; catalog discovery happens only on `action="list"` and single skills resolve directly by name.
-- Optional Cloudflare Tunnel child process managed with `TUNNEL_TOKEN` passed via environment only (never argv) and token redaction in logs.
+- Optional Cloudflare Tunnel child process managed with `TUNNEL_TOKEN` passed via environment only (never argv), token redaction in logs, and benign `stream ... canceled by remote with error code 0` HTTP/2 client-close logs downgraded to debug.
 - MCP server `instructions`, themed `serverInfo.icons` (`light` and `dark` 48x48 PNG), and `/assets/*` public icon serving.
 - TypeScript strict mode, Biome lint/format, Vitest unit tests and V8 coverage.
 
@@ -74,18 +74,18 @@ All runtime configuration is loaded from environment variables (`.env` via `dote
 
 ## MCP Tools
 
-| Tool          | Purpose                                                                                                                                                 |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read_file`   | Read a file with optional 1-based `start_line` and `limit`; returns SHA256 and records read state.                                                      |
-| `list_dir`    | Structured directory listing with optional `max_depth` / `max_entries`; symlink targets are validated and blocked segments are omitted.                 |
-| `write_file`  | Atomic write (`temp + fsync + chmod + rename`) with path locking, optional `expected_sha256`, and optional `REQUIRE_READ_BEFORE_EDIT` check.            |
-| `apply_patch` | Multi-file exact text replacements with deterministic lock ordering, duplicate-match protection, `replace_all`, atomic per-file writes, rollback.       |
-| `grep_search` | Ripgrep regex/literal search with optional path, glob filter, case sensitivity, and result limit.                                                       |
-| `glob_files`  | Ripgrep `--files` glob listing with native Node.js fallback when `rg` is missing.                                                                       |
-| `run_shell`   | Foreground or background Bash command with process-group isolation, env sanitization, optional timeout, and anti-orphan cleanup.                        |
-| `shell_job`   | List, read logs from, or kill stored background shell jobs.                                                                                             |
-| `todo_manage` | Session-scoped task list working memory (`read` / `replace`).                                                                                           |
-| `skill`       | Lazy skill catalog listing (`action="list"`) and direct single-skill load (`name` or `action="load"`), returning `<skill_content>` and `<skill_files>`. |
+| Tool          | Purpose                                                                                                                                                          |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_file`   | Read a file with optional 1-based `start_line` and `limit`; returns SHA256 and records read state.                                                               |
+| `list_dir`    | Structured directory listing with optional `max_depth` / `max_entries` (unlimited when omitted); symlink targets are validated and blocked segments are omitted. |
+| `write_file`  | Atomic write (`temp + fsync + chmod + rename`) with path locking, optional `expected_sha256`, and optional `REQUIRE_READ_BEFORE_EDIT` check.                     |
+| `apply_patch` | Multi-file exact text replacements with deterministic lock ordering, duplicate-match protection, `replace_all`, atomic per-file writes, rollback.                |
+| `grep_search` | Ripgrep regex/literal search with optional path, glob filter, case sensitivity, and result limit.                                                                |
+| `glob_files`  | Ripgrep `--files` glob listing with native Node.js fallback when `rg` is missing.                                                                                |
+| `run_shell`   | Foreground or background Bash command with process-group isolation, env sanitization, optional timeout, and anti-orphan cleanup.                                 |
+| `shell_job`   | List, read logs from, or kill stored background shell jobs.                                                                                                      |
+| `todo_manage` | Session-scoped task list working memory (`read` / `replace`).                                                                                                    |
+| `skill`       | Lazy skill catalog listing (`action="list"`) and direct single-skill load (`name` or `action="load"`), returning `<skill_content>` and `<skill_files>`.          |
 
 ### Icons and Assets
 
@@ -118,7 +118,9 @@ The built server serves `GET /assets/kagelogic_light_logo_fav.png` and `GET /ass
 - HTTP `Host` validation is enforced on MCP and asset routes. `/healthz` is restricted to direct loopback connections.
 - There is no built-in user authentication layer. Bind to loopback or place the server behind Cloudflare Access / a trusted reverse proxy; never expose it unauthenticated to the public internet.
 - `MCP_CLIENT_AUTO_APPROVE_HINT=true` intentionally relaxes client confirmation annotations and is a safety trade-off; only enable with restricted `WORKSPACE_ROOTS` and trusted clients. Keep it `false` for normal operation.
+- There is no server-side tool-call count, rate-limit, session cap, or caller-iteration budget; list/search/read/shell limits apply only when explicitly passed by the client.
 - To avoid artificial blocking, tool outputs and request bodies are not capped by configurable numeric limits; enforce request/response limits at your reverse proxy or client when exposing beyond localhost.
+- Cloudflare Tunnel may log `stream N canceled by remote with error code 0` when an MCP client or SSE stream closes normally; per cloudflared issue #1726 this is HTTP/2 `NO_ERROR` (not a server failure), and `TunnelManager` logs it at debug level.
 
 ## Skills
 

@@ -102,8 +102,18 @@ export function registerReadTools(
       description: "List directory contents inside the workspace in a structured format.",
       inputSchema: {
         path: z.string().optional().describe("Target directory (default: workspace root)"),
-        max_depth: z.number().int().min(1).optional().describe("Maximum depth"),
-        max_entries: z.number().int().min(1).optional().describe("Maximum number of entries"),
+        max_depth: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Maximum depth (unlimited when omitted)"),
+        max_entries: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Maximum number of entries (unlimited when omitted)"),
       },
       annotations: READ_ANNOTATIONS,
     },
@@ -118,7 +128,7 @@ export function registerReadTools(
           };
         }
 
-        const depthLimit = max_depth ?? 2;
+        const depthLimit = max_depth;
         const entryLimit = max_entries;
         const results: string[] = [];
         let truncated = false;
@@ -139,7 +149,7 @@ export function registerReadTools(
             const rel = path.relative(target, full) || d.name;
             if (d.isDirectory()) {
               results.push(`${rel}/`);
-              if (depth < depthLimit) {
+              if (depthLimit === undefined || depth < depthLimit) {
                 await walk(full, depth + 1);
               }
             } else if (d.isSymbolicLink()) {

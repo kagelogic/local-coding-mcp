@@ -9,13 +9,25 @@ export interface McpSessionEntry {
   readonly transport: StreamableHTTPServerTransport;
 }
 
+export interface SessionManagerOptions {
+  readonly sseKeepAliveMs?: number;
+}
+
+// Explicit SSE comment heartbeat interval for Streamable HTTP streams. This keeps
+// Cloudflare/proxy connections alive during long tool executions without adding SSE events.
+export const SSE_KEEP_ALIVE_MS = 15_000;
+
 export class SessionManager {
   private readonly sessions = new Map<string, McpSessionEntry>();
+  private readonly sseKeepAliveMs: number;
 
   constructor(
     private readonly deps: ServerDependencies,
     private readonly logger: Logger,
-  ) {}
+    options: SessionManagerOptions = {},
+  ) {
+    this.sseKeepAliveMs = options.sseKeepAliveMs ?? SSE_KEEP_ALIVE_MS;
+  }
 
   get(sessionId: string): McpSessionEntry | undefined {
     return this.sessions.get(sessionId);
@@ -31,6 +43,7 @@ export class SessionManager {
 
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => crypto.randomUUID(),
+      keepAliveMs: this.sseKeepAliveMs,
       onsessioninitialized: (sessionId) => {
         registeredId = sessionId;
         this.sessions.set(sessionId, {

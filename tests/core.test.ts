@@ -302,8 +302,15 @@ test("S1, S4, S6: Full MCP Streamable HTTP lifecycle, tools, optimistic lock, an
     const tinyListRes = await callTool(70, "list_dir", { path: "tiny", max_entries: 1 });
     assert.ok(!tinyListRes.content[0].text.includes("TRUNCATED"));
 
+    await fs.mkdir(path.join(tmpRoot, "deep/a/b/c"), { recursive: true });
+    await fs.writeFile(path.join(tmpRoot, "deep/a/b/c/leaf.txt"), "deep leaf\n", "utf8");
+
     const listRes = await callTool(7, "list_dir", {});
     assert.ok(listRes.content[0].text.includes("hello.txt"));
+    assert.ok(
+      listRes.content[0].text.includes("deep/a/b/c/leaf.txt"),
+      "list_dir without max_depth must not silently truncate deep directories",
+    );
 
     const grepRes = await callTool(8, "grep_search", { pattern: "LINE_TWO" });
     assert.ok(grepRes.content[0].text.includes("LINE_TWO"));
@@ -1209,5 +1216,91 @@ test("Search: missing rg returns clear grep error and glob uses native fallback"
     await bgJobManager.killAll();
     await processRegistry.shutdownAll();
     await fs.rm(searchWs, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("Streamable HTTP: explicit SSE keep-alive heartbeat comment", async () => {
+  const heartbeatWs = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "lcmcp-heartbeat-")),
+  );
+  const logger = new Logger("error");
+  const cfg = makeTestConfig(heartbeatWs, {
+    allowedHosts: new Set(["127.0.0.1"]),
+  });
+  const pathJail = new PathJail(cfg);
+  const fileLock = new KeyedLock();
+  const processRegistry = new ProcessRegistry(logger);
+  const bgJobManager = new BackgroundJobManager(cfg, processRegistry);
+  const sessionManager = new SessionManager(
+    { config: cfg, pathJail, fileLock, processRegistry, bgJobManager, logger },
+    logger,
+    { sseKeepAliveMs: 25 },
+  );
+  const server = createHttpServer(cfg, sessionManager, logger);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  (cfg.allowedHosts as Set<string>).add(`127.0.0.1:${addr.port}`);
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    const initRes = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "heartbeat-test", version: "1.0.0" },
+        },
+      }),
+    });
+    const sessionId = initRes.headers.get("mcp-session-id");
+    assert.ok(sessionId);
+    await initRes.text();
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2000);
+    const streamRes = await fetch(baseUrl, {
+      method: "GET",
+      headers: {
+        Accept: "text/event-stream",
+        "mcp-session-id": sessionId,
+      },
+      signal: controller.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    assert.ok(streamRes.headers.get("content-type")?.includes("text/event-stream"));
+    const reader = streamRes.body?.getReader();
+    assert.ok(reader);
+    const decoder = new TextDecoder();
+    let received = "";
+    try {
+      while (!received.includes(": keepalive")) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        received += decoder.decode(chunk.value, { stream: true });
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+    assert.ok(received.includes(": keepalive"), `missing keepalive heartbeat: ${received}`);
+    await reader.cancel().catch(() => undefined);
+    controller.abort();
+  } finally {
+    await new Promise<void>((r) => {
+      server.close(() => r());
+      server.closeAllConnections?.();
+    });
+    await sessionManager.closeAll();
+    await bgJobManager.killAll();
+    await processRegistry.shutdownAll();
+    await fs.rm(heartbeatWs, { recursive: true, force: true }).catch(() => undefined);
   }
 });

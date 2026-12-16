@@ -46,12 +46,19 @@ export class TunnelManager {
       return token.length > 0 ? line.split(token).join("[REDACTED]") : line;
     };
 
-    rlOut.on("line", (line) => {
-      if (line.trim()) this.logger.info("cloudflared", { line: redactToken(line) });
-    });
-    rlErr.on("line", (line) => {
-      if (line.trim()) this.logger.info("cloudflared", { line: redactToken(line) });
-    });
+    const logLine = (rawLine: string): void => {
+      if (!rawLine.trim()) return;
+      const line = redactToken(rawLine);
+      // cloudflared logs normal HTTP/2 NO_ERROR client disconnects at ERR; keep them out of info logs.
+      if (/stream \d+ canceled by remote with error code 0\b/.test(rawLine)) {
+        this.logger.debug("cloudflared stream closed by client", { line });
+        return;
+      }
+      this.logger.info("cloudflared", { line });
+    };
+
+    rlOut.on("line", logLine);
+    rlErr.on("line", logLine);
 
     const cleanupStreams = () => {
       rlOut.close();
